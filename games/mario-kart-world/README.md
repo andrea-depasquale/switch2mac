@@ -5,7 +5,8 @@ Title ID `0400C3F00006E000`. Profile: [`nxnative/dm/games/0400C3F00006E000`](../
 | Version | Title version | Status |
 |---|---|---|
 | 1.0.0 | 0 | Tested on an M1 Max (64 GB, macOS 26): title, menus, Grand Prix, free roam, traffic and movies; ~58 fps in races with Performance mode on, 2560x1440 |
-| any update | — | **Untested** |
+| 1.8.0 | 917504 | Tested on an M4 Pro (24 GB, macOS 27): title, menus, a full race; 60 fps with Performance mode on, 2560x1440. Memory rose to ~18 GB (peak 19 GB) over 11 minutes. Modules `main subsdk0 subsdk1 sdk` (subsdk1 is nnEcli, Mono; `main` takes only its allocator). 20 of 317 run-time shaders are new in 1.8.0 and not in the dump: the first race saves them, then `refresh` + `install` |
+| other updates | — | **Untested**, not in the profile |
 
 ## Files here
 
@@ -42,3 +43,7 @@ An update has other build IDs, and from 1.8.0 on also a `subsdk1` module and a n
 3. Expect differences: the update may move functions the rewriter patches, and the original 1.8.0 patch series found the movie player changed (1.8.0 decodes through `movie::VideoDecoder`, 1.0.0 through `nn::codec`; both are handled in `nxnative/dm/host`).
 
 Please report what happens (log + screenshots, no game files). Mark such builds as untested.
+
+1.8.0 re-laid out `Shader/Drive.Nin_Ounce_NVN2.release.sarc.zs`, so `runtime_shaders.tsv` has a second row for each of its run-time shaders; `build` takes the row whose bytes match the key.
+
+`modules` lists the union of the versions' modules. `build` rewrites only those the dump has (and clears a previous version's leftovers from `work/build/patched`), and the host skips a subsdk whose rewritten tables are not there, so one profile builds 1.0.0 and 1.8.0. The app's version string comes from the matched `build` line.

@@ -38,6 +38,9 @@ def py():
 
 def env():
     e = dict(os.environ, PATH=f'{VENV / "bin"}:{os.environ["PATH"]}', DMSH_BORDER_EMU='0', DM_ALLOW_OTHER_METAL='1')
+    # the translator (dmsh_xlate) targets .NET 10; with only a newer runtime installed (.NET 11) it would not start. Roll-forward to the next major runs the same dlls
+    # (the lock file's fingerprints are unchanged); with a .NET 10 runtime present it is the one used, as before
+    e.setdefault('DOTNET_ROLL_FORWARD', 'Major')
     if 'DOTNET_ROOT' not in e:
         for d in ('/usr/local/share/dotnet', '/opt/homebrew/opt/dotnet/libexec', str(Path.home() / '.dotnet')):
             if Path(d, 'dotnet').exists(): e['DOTNET_ROOT'] = d; break
@@ -77,8 +80,8 @@ def check_version(tid, bid):
     rows = [l.split('\t') for l in (NX / f'dm/games/{tid}/game.tsv').read_text().splitlines() if l.startswith('build\t')]
     known = {c.split('=', 1)[1]: r[2] for r in rows for c in r[3:] if c.startswith('main=')}
     if bid in known:
-        print(f'  {GAMES[tid]["name"]} {known[bid]} (main {bid}): tested')
-        return
+        print(f'  {GAMES[tid]["name"]} {known[bid]} (main {bid}): in the profile')
+        return known[bid]
     sys.exit(f'main build ID {bid} is not a version this profile knows ({", ".join(known.values())}).\n'
              f'This version is UNTESTED: its build line (game.tsv) and module list must be added first (see {GAMES[tid]["dir"].relative_to(ROOT)}/README.md, "Other versions").')
 
@@ -115,7 +118,7 @@ def runtime_shaders(tid, w):
     out = w / 'runtime'; out.mkdir(exist_ok=True)
     if not table.exists(): return None
     rows = [l.rstrip('\n').split('\t') for l in table.open() if l.strip() and not l.startswith('#')]
-    blobs, bad = {}, 0
+    blobs = {}
     def blob(name):
         if name not in blobs:
             if name == 'main': blobs[name] = (w / 'shader/main.img').read_bytes()
@@ -123,11 +126,14 @@ def runtime_shaders(tid, w):
                 b = (w / 'input/romfs' / name).read_bytes()
                 blobs[name] = zstandard.ZstdDecompressor().stream_reader(b).read(1 << 31) if name.endswith('.zs') else b
         return blobs[name]
+    got = set()   # a key may have a row per game version (Mario Kart World 1.8.0 re-laid out a shader archive): the row whose bytes match the key is the one taken
     for key, cf, co, kf, ko, n in rows:
+        if key in got: continue
         ctl = blob(cf)[int(co, 16):int(co, 16) + 0xd8]; code = blob(kf)[int(ko, 16):int(ko, 16) + int(n)]
-        if hashlib.sha256(ctl + code).hexdigest()[:16] != key: bad += 1; continue
-        (out / f'{key}.ctl').write_bytes(ctl); (out / f'{key}.code').write_bytes(code)
-    print(f'  {len(rows) - bad} of {len(rows)} run-time shaders taken from the dump' + (f' ({bad} did not match: another game version?)' if bad else ''))
+        if hashlib.sha256(ctl + code).hexdigest()[:16] != key: continue
+        (out / f'{key}.ctl').write_bytes(ctl); (out / f'{key}.code').write_bytes(code); got.add(key)
+    keys = {r[0] for r in rows}; bad = len(keys - got)
+    print(f'  {len(got)} of {len(keys)} run-time shaders taken from the dump' + (f' ({bad} not found in this version: the app saves them as you play, then refresh)' if bad else ''))
     return out
 
 
@@ -166,7 +172,7 @@ def host_and_app(a, tid, w, lib, e):
     app = w / f'{g["name"]}.app'
     run([py(), NX / 'dm/mac/pack_app.py', app, '--host', NX / 'dm/host/dmhost', '--patched', w / 'build/patched', '--romfs', w / 'extract/RomFS.img',
          '--msl', lib, '--tables', prof, '--font', font, '--env-file', g['dir'] / 'env.txt', '--settings', w / 'build/launcher.json', '--launcher-window', 'off',
-         '--title-id', tid, '--name', g['name'], '--version', g['version'], '--lang', 'en-US', '--marker', g['marker']], env=e)
+         '--title-id', tid, '--name', g['name'], '--version', (w / 'version.txt').read_text().strip() if (w / 'version.txt').exists() else g['version'], '--lang', 'en-US', '--marker', g['marker']], env=e)
     (w / 'title.txt').write_text(tid)
     print(f'\ndone: {app}\nnext: ./switch2mac.py install')
 
@@ -175,7 +181,7 @@ def build(a):
     e = env(); w, ex, b, sh, cache = paths(a)
     if 'DOTNET_ROOT' not in e: sys.exit('.NET is missing: run ./switch2mac.py setup for the checks')
     exefs, romfs = dump_dirs(a.dump)
-    say('the dump'); tid, bid = title_and_build(exefs); check_version(tid, bid)
+    say('the dump'); tid, bid = title_and_build(exefs); ver = check_version(tid, bid)
     for d in (ex / 'ExeFS', b, sh): d.mkdir(parents=True, exist_ok=True)
     say('game files: code modules and the RomFS image (a few minutes; reused when unchanged)')
     for f in exefs.iterdir():
@@ -184,7 +190,16 @@ def build(a):
     run([py(), NX / 'dm/tools/romfs_image.py', '--reuse', w / 'input/romfs', ex / 'RomFS.img'], env=e)
     say('code: rewrite the game modules for the Mac')
     mods = subprocess.run([py(), NX / 'dm/games/game.py', tid, 'modules'], capture_output=True, text=True, check=True).stdout.split()
-    for m in mods: run([py(), NX / 'dm/tools/patch_nso.py', ex / 'ExeFS' / m, b / 'patched', m], env=e)
+    # the profile lists the union of its versions' modules (Mario Kart World 1.8.0 adds subsdk1): rewrite those this dump has, and drop what an earlier build of
+    # another version left in build/patched, since the host loads every profile module whose tables it finds there
+    for m in mods:
+        if (exefs / m).is_file(): continue
+        if m in ('main', 'sdk'): sys.exit(f'the dump has no exefs/{m}')
+        print(f'  {m}: not in this version, skipped')
+        for f in (b / 'patched').glob(f'{m}.*'): f.unlink()
+    for m in mods:
+        if (exefs / m).is_file(): run([py(), NX / 'dm/tools/patch_nso.py', ex / 'ExeFS' / m, b / 'patched', m], env=e)
+    (w / 'version.txt').write_text(ver)
     lib = shaders(a, tid, w, sh, cache, e)
     host_and_app(a, tid, w, lib, e)
 

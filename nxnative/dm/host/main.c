@@ -100,7 +100,12 @@ static void host_preload(int argc, char **argv) {
         for (char *t = strtok(s, " "); t && g_argc < 63; t = strtok(NULL, " ")) g_argv[g_argc++] = t;
         LOG("game arguments from the game profile: %s", DM_GAME_ARGS);
     }
-    if (!n) { static const char *def[] = DM_GAME_MODULES; for (int k = 0; k < DM_GAME_NMOD; k++) names[n++] = def[k]; }   // default module list from the game profile's modules (Mario: main sdk)
+    if (!n) { static const char *def[] = DM_GAME_MODULES; for (int k = 0; k < DM_GAME_NMOD; k++) {   // default module list from the game profile's modules (Mario: main sdk)
+        // A profile that covers several versions lists the union of their modules (Mario Kart World: 1.8.0 adds subsdk1); a subsdk this version's dump has not got was
+        // not rewritten, so it is skipped. main and sdk are never optional: their missing tables still stop the load (read_layout)
+        char p[1024]; snprintf(p, sizeof p, "%s/%s.fixups.tsv", argv[1], def[k]);
+        if (strcmp(def[k], "main") && strcmp(def[k], "sdk") && access(p, F_OK)) { LOG("%s: in the profile's modules, not in this version's build: skipped", def[k]); continue; }
+        names[n++] = def[k]; } }
     load_modules(argv[1], names, n);
     dm_sdk_major();   // logs the SDK version, which SDK-dependent behaviour follows (loader.c)
     uint64_t ta = now_ns();
