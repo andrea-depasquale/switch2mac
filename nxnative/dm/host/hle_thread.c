@@ -215,6 +215,20 @@ static void wake(thr_t *t, int64_t res) {
     wait_unlink(t); t->wkind = 0; t->woke = 1; t->wres = res; pthread_cond_signal(&t->cv);
     note_runnable(t);
 }
+// DM_TMO_LOG=1 (diagnostic): waits with a real timeout (ns > 0) that ran out, as one line a frame with their count, and every 1800 frames the call sites (svc return address) by count
+uint64_t dm_guest_frame(void);
+static int g_tmo = -1; static uint64_t g_tmo_fr; static int g_tmo_n; static struct { uint64_t lr; int64_t ns; int kind; unsigned n; } g_tmo_site[64];
+static void tmo_note(thr_t *t, int kind, int64_t ns) {
+    if (g_tmo < 0) { const char *e = getenv("DM_TMO_LOG"); g_tmo = e && atoi(e) > 0; }
+    if (!g_tmo || ns <= 0) return;
+    uint64_t f = dm_guest_frame();
+    if (f != g_tmo_fr) { if (g_tmo_n) LOG("[tmo] frame %llu %d", (unsigned long long)g_tmo_fr, g_tmo_n); g_tmo_fr = f; g_tmo_n = 0;
+        static uint64_t last_dump; if (f >= last_dump + 1800) { last_dump = f; for (int i = 0; i < 64 && g_tmo_site[i].n; i++) { module_t *m = module_of((void *)g_tmo_site[i].lr);
+            LOG("[tmo] site %s+%#llx kind %d timeout %lld us: %u", m ? m->name : "?", m ? g_tmo_site[i].lr - (uint64_t)m->base : g_tmo_site[i].lr, g_tmo_site[i].kind, (long long)(g_tmo_site[i].ns / 1000), g_tmo_site[i].n); } } }
+    g_tmo_n++;
+    for (int i = 0; i < 64; i++) { if (!g_tmo_site[i].n) { g_tmo_site[i].lr = t->last_lr; g_tmo_site[i].ns = ns; g_tmo_site[i].kind = kind; }
+        if (g_tmo_site[i].lr == t->last_lr && g_tmo_site[i].kind == kind) { g_tmo_site[i].n++; break; } }
+}
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT
 static int64_t block(thr_t *t, int kind, int64_t ns) {
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
@@ -229,11 +243,11 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
         int rc;
         if (det_wait) {
             uint64_t now = guest_ns();
-            if (now >= guest_deadline) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+            if (now >= guest_deadline) { wait_unlink(t); t->wkind = 0; tmo_note(t, kind, ns); return R_TIMEOUT; }
             (void)(guest_deadline - now);
             rc = pthread_cond_wait(&t->cv, &G);
         } else rc = ns > 0 ? pthread_cond_timedwait(&t->cv, &G, &dl) : pthread_cond_wait(&t->cv, &G);
-        if (rc == ETIMEDOUT && !t->woke && (!det_wait || guest_ns() >= guest_deadline)) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+        if (rc == ETIMEDOUT && !t->woke && (!det_wait || guest_ns() >= guest_deadline)) { wait_unlink(t); t->wkind = 0; tmo_note(t, kind, ns); return R_TIMEOUT; }
     }
     return t->wres;
 }
@@ -902,6 +916,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
             // The ideal core is not in the new mask (-2/-3 keep the ideal core but pin the thread to other cores): as in Horizon, move the ideal core to the lowest core in the mask.
             // Otherwise GetCurrentProcessorNumber reports core 0 even for threads pinned to cores 1 / 2, and a job system with per-core queues (SMBW's BaseProcExecutor) takes core 0's work while nobody drains the queues of cores 1 / 2
             if (t->mask && (t->core < 0 || !(t->mask >> t->core & 1))) t->core = __builtin_ctzll(t->mask); }
+        if (g_flag.thr) LOG("SetThreadCoreMask h=%#x ideal=%d mask=%#llx", (unsigned)regs[0], (int)regs[1], (unsigned long long)regs[2]);
         regs[0] = t ? 0 : R_BAD_HANDLE; return 1;
     }
     case 0x10: { thr_t *t = cur(); int c = t->core;   // The current core number is always 0..2 (never negative); a thread with no ideal core reports the lowest core its mask allows, not core 0 outside it

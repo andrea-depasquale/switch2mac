@@ -98,7 +98,14 @@ static void *memstat_thread(void *p) {
     uint64_t t0 = now_ns();
     const char *ds = getenv("DM_MEMSTAT_DUMP"); int dump_at = ds ? atoi(ds) : -1;
     char dp[1100]; snprintf(dp, sizeof dp, "%s.regions", (const char *)p);
-    for (int sec = 0;; sec++) { sample(f, (now_ns() - t0) / 1e9, dev); if (sec == dump_at) dump_regions(dp); sleep(1); }
+    // The walk's cost is logged once a minute: the kernel counts each region's resident and dirty pages for it, and a game holding 20 GB of guest memory waits on its page faults
+    // meanwhile (three Mario Kart World sessions sampled with it ran at 30 fps with 60-150 ms hitches)
+    uint64_t worst = 0, total = 0;
+    for (int sec = 0;; sec++) {
+        uint64_t s0 = now_ns(); sample(f, (now_ns() - t0) / 1e9, dev); uint64_t d = now_ns() - s0; total += d; if (d > worst) worst = d;
+        if (sec % 60 == 59) { LOG("memstat: one sample takes %.1f ms on average, %.1f ms at most (the last minute)", total / 60e6, worst / 1e6); worst = total = 0; }
+        if (sec == dump_at) dump_regions(dp); sleep(1);
+    }
     return NULL;
 }
 

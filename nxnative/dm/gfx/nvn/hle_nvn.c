@@ -1115,22 +1115,117 @@ NVN(nvnCommandBufferSetViewports, void, NVNcommandBuffer *c, int first, int n, c
 NVN(nvnCommandBufferSetScissor, void, NVNcommandBuffer *c, int x, int y, int w, int h) { *REC(c, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h}; }
 NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
 // DM_DRAW_BT=@<file> (diagnostic): one shader key (16 hex) per line; a draw recorded while a program holding one of them is bound logs the game's call chain (3 per key): which game code submits it
-static struct { int on, n; uint8_t key[512][8]; int hits[512]; } g_dbt = {-1};
+static struct { _Atomic int on; int n, count, limit; uint8_t key[512][8]; int hits[512]; } g_dbt = {.on = -1};
+static pthread_once_t dbt_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t dbt_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread int t_dbt = -1;   // the bound program's matching key on this thread (-1 none)
 static void dbt_init(void) {
-    g_dbt.on = 0; const char *e = getenv("DM_DRAW_BT"); if (!e || *e != '@') return;
-    FILE *f = fopen(e + 1, "r"); if (!f) { LOG("[RED] DM_DRAW_BT: cannot open %s", e + 1); return; }
+    const char *e = getenv("DM_DRAW_BT"); if (!e || *e != '@') { g_dbt.on = 0; return; }
+    FILE *f = fopen(e + 1, "r"); if (!f) { g_dbt.on = 0; LOG("[RED] DM_DRAW_BT: cannot open %s", e + 1); return; }
     char ln[64]; while (g_dbt.n < 512 && fgets(ln, sizeof ln, f)) { unsigned b[8]; if (sscanf(ln, "%2x%2x%2x%2x%2x%2x%2x%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) != 8) continue; for (int i = 0; i < 8; i++) g_dbt.key[g_dbt.n][i] = (uint8_t)b[i]; g_dbt.n++; }
-    fclose(f); g_dbt.on = g_dbt.n > 0; LOG("DM_DRAW_BT: %d shader keys", g_dbt.n);
+    fclose(f);
+    e = getenv("DM_DRAW_COUNT"); g_dbt.count = e && atoi(e) > 0;
+    e = getenv("DM_DRAW_BT_N"); g_dbt.limit = e ? atoi(e) : 3;
+    g_dbt.on = g_dbt.n > 0; LOG("DM_DRAW_BT: %d shader keys", g_dbt.n);
 }
 static void dbt_bind(const prog_t *p) {
-    if (g_dbt.on < 0) dbt_init(); if (!g_dbt.on) return; t_dbt = -1; if (!p) return;
+    if (g_dbt.on < 0) pthread_once(&dbt_once, dbt_init);
+    t_dbt = -1;
+    if (!g_dbt.on || !p) return;
     for (unsigned st = 0; st < p->nstage && st < 6; st++) { uint8_t k[8]; if (!prog_key(p, st, k)) continue;
         for (int i = 0; i < g_dbt.n; i++) if (!memcmp(k, g_dbt.key[i], 8)) { t_dbt = i; return; } }
 }
+// DM_DRAW_OBJ=<main offset of the return address>:<offset of the saved object register in that callee's frame> (diagnostic, with DM_DRAW_COUNT): the game object behind each counted draw,
+// read from the guest stack (Mario Kart World 1.8.0 plants: 0x76dec:0x50, x20 saved by main+0x76f60). A frame whose count dips (3+ below both neighbours, which differ by 2 or less) logs the
+// objects drawn in both neighbours but not in it, with 64 bytes of each object as it is now
+static __thread uint64_t t_gx21, t_gx24;
+#define OBJ_MAX 1024
+static struct { uint64_t ret, slot; int on; uint64_t obj[3][OBJ_MAX]; int n[3]; uint64_t f[3]; uint64_t lh[3][256]; uint32_t lc[3][256]; int ln[3]; uint64_t ve[3][8]; uint32_t vc[3][8]; int vn[3]; } g_dobj = {.on = -1};
+static int dm_safe_read(uint64_t a, void *out, size_t n) { vm_size_t g = 0; if (a < 0x100000000ull) return 0; return vm_read_overwrite(mach_task_self(), a, n, (vm_address_t)out, &g) == KERN_SUCCESS && g == n; }
+static void dbt_obj_note(void) {
+    if (g_dobj.on < 0) { const char *e = getenv("DM_DRAW_OBJ"); g_dobj.on = e && sscanf(e, "%llx:%llx", (unsigned long long *)&g_dobj.ret, (unsigned long long *)&g_dobj.slot) == 2; }
+    if (!g_dobj.on) return;
+    uint64_t fp = (uint64_t)__builtin_frame_address(0);
+    for (int k = 0; k < 40 && fp; k++) { uint64_t nfp = ((uint64_t *)fp)[0], lr = ((uint64_t *)fp)[1] & 0x0000ffffffffffffull; module_t *m = module_of((void *)lr);
+        if (m && !strcmp(m->name, "main") && lr - (uint64_t)m->base == 0xb9cc0) {   // a draw from main+0xb8480: its x24 (indices drawn so far / 3, 0 at a list's first range) and x21 (range cursor, list + 8 at the first)
+            uint32_t idx = (uint32_t)t_gx24; uint64_t cur = t_gx21;
+            uint16_t field;
+            if (idx == 0 && g_dobj.ln[2] < 256 && dm_safe_read(cur - 6, &field, sizeof field)) {
+                g_dobj.lh[2][g_dobj.ln[2]] = cur - 8;
+                g_dobj.lc[2][g_dobj.ln[2]++] = field;
+            }
+            // main+0xb8480's per-view item list: its sp = this frame record + 16 (the thunk is a tail jump); [sp+0x58] = the table owner (x28 of the cluster loop), [sp+0x100] = view byte;
+            // list holder = [[owner+8]+0x40]; entry = [holder+0x38] + view*16 = {u32 count, items}
+            if (idx == 0) { uint64_t sp = fp + 16, own = 0, h1 = 0, holder = 0, tab = 0; uint8_t view = 0; uint32_t cnt = 0;
+                if (dm_safe_read(sp + 0x58, &own, 8) && dm_safe_read(sp + 0x100, &view, 1) && dm_safe_read(own + 8, &h1, 8) && dm_safe_read(h1 + 0x40, &holder, 8) && dm_safe_read(holder + 0x38, &tab, 8) && dm_safe_read(tab + view * 16, &cnt, 4)) {
+                    int k; for (k = 0; k < g_dobj.vn[2]; k++) if (g_dobj.ve[2][k] == tab + view * 16) break;
+                    if (k == g_dobj.vn[2] && k < 8) { g_dobj.ve[2][k] = tab + view * 16; g_dobj.vc[2][k] = cnt; g_dobj.vn[2]++; } } } }
+        if (m && !strcmp(m->name, "main") && lr - (uint64_t)m->base == g_dobj.ret) {
+            if (g_dobj.n[2] < OBJ_MAX && dm_safe_read(fp + g_dobj.slot, &g_dobj.obj[2][g_dobj.n[2]], sizeof(uint64_t))) g_dobj.n[2]++;
+            return;
+        }
+        if (nfp <= fp) break; fp = nfp; }
+}
+static int obj_cnt(int slot, uint64_t o) { int c = 0; for (int i = 0; i < g_dobj.n[slot]; i++) c += g_dobj.obj[slot][i] == o; return c; }
+static void dbt_obj_frame(uint64_t done) {   // frame `done` finished: slots 0, 1, 2 = frames done-2, done-1, done
+    if (g_dobj.on <= 0) return;
+    g_dobj.f[2] = done;
+    if (done % 900 == 0) LOG("[drawobj] frame %llu: %d draws with an object found", (unsigned long long)done, g_dobj.n[2]);
+    if (g_dobj.f[1] + 1 == done && g_dobj.f[0] + 2 == done) {
+        int a = g_dobj.n[0], b = g_dobj.n[1], c = g_dobj.n[2];
+        if (abs(a - c) <= 2 && b <= (a < c ? a : c) - 3) {
+            char ln[2048]; int q = snprintf(ln, sizeof ln, "[drawobj] dip frame %llu: %d %d %d, missing:", (unsigned long long)g_dobj.f[1], a, b, c); int miss = 0;
+            for (int i = 0; i < a && q < (int)sizeof ln - 40; i++) { uint64_t o = g_dobj.obj[0][i]; int j; for (j = 0; j < i; j++) if (g_dobj.obj[0][j] == o) break; if (j < i) continue;
+                int c0 = obj_cnt(0, o), c1 = obj_cnt(1, o), c2 = obj_cnt(2, o); if (c1 < c0 && c1 < c2) { q += snprintf(ln + q, sizeof ln - q, " %#llx(%d/%d/%d)", (unsigned long long)o, c0, c1, c2);
+                    if (miss++ < 3) {
+                        // This object belonged to an earlier frame and may have been unmapped.
+                        for (int off = 0; off <= 0x80; off += 0x80) {
+                            uint32_t words[16];
+                            if (!dm_safe_read(o + off, words, sizeof words)) continue;
+                            char hx[160]; int h = 0;
+                            for (int w = 0; w < 16; w++) h += snprintf(hx + h, sizeof hx - h, "%08x ", words[w]);
+                            LOG("[drawobj]   %#llx%s: %s", (unsigned long long)o, off ? "+0x80" : "", hx);
+                        }
+                    }
+                }
+            }
+            LOG("%s (%d objects)", ln, miss);
+            for (int s2 = 0; s2 < 3; s2++) { char lb[8192]; int q2 = snprintf(lb, sizeof lb, "[drawlist] frame %llu (%d lists):", (unsigned long long)g_dobj.f[s2], g_dobj.ln[s2]);
+                for (int i = 0; i < g_dobj.ln[s2] && q2 < (int)sizeof lb - 40; i++) q2 += snprintf(lb + q2, sizeof lb - q2, " %llx:%u", (unsigned long long)g_dobj.lh[s2][i] & 0xffffffffffull, g_dobj.lc[s2][i]);
+                q2 += snprintf(lb + q2, sizeof lb - q2, " | view lists"); for (int k = 0; k < g_dobj.vn[s2]; k++) q2 += snprintf(lb + q2, sizeof lb - q2, " %llx:%u", (unsigned long long)g_dobj.ve[s2][k], g_dobj.vc[s2][k]);
+                LOG("%s", lb); }
+        }
+    }
+    for (int s = 0; s < 2; s++) { memcpy(g_dobj.obj[s], g_dobj.obj[s + 1], sizeof g_dobj.obj[s]); g_dobj.n[s] = g_dobj.n[s + 1]; g_dobj.f[s] = g_dobj.f[s + 1];
+        memcpy(g_dobj.lh[s], g_dobj.lh[s + 1], sizeof g_dobj.lh[s]); memcpy(g_dobj.lc[s], g_dobj.lc[s + 1], sizeof g_dobj.lc[s]); g_dobj.ln[s] = g_dobj.ln[s + 1];
+        memcpy(g_dobj.ve[s], g_dobj.ve[s + 1], sizeof g_dobj.ve[s]); memcpy(g_dobj.vc[s], g_dobj.vc[s + 1], sizeof g_dobj.vc[s]); g_dobj.vn[s] = g_dobj.vn[s + 1]; }
+    g_dobj.n[2] = 0; g_dobj.ln[2] = 0; g_dobj.vn[2] = 0;
+}
 static void dbt_draw(int count) {
-    if (g_dbt.on <= 0 || t_dbt < 0 || g_dbt.hits[t_dbt] >= 3) return; g_dbt.hits[t_dbt]++; const uint8_t *k = g_dbt.key[t_dbt];
-    LOG("[drawbt] vs %02x%02x%02x%02x%02x%02x%02x%02x count %d (%d)", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], count, g_dbt.hits[t_dbt]);
+    if (g_dbt.on <= 0 || t_dbt < 0) return;
+    uint64_t dm_guest_frame(void);
+    // Command buffers can be recorded concurrently. Sample the frame inside the lock
+    // so an older writer cannot roll the shared three-frame history backwards.
+    pthread_mutex_lock(&dbt_lock);
+    if (g_dbt.count) {
+        static uint64_t fr; static int n;
+        uint64_t f = dm_guest_frame();
+        if (f != fr) {
+            if (n) LOG("[drawcnt] frame %llu %d", (unsigned long long)fr, n);
+            dbt_obj_frame(fr);
+            fr = f; n = 0;
+        }
+        n++;
+        dbt_obj_note();
+        pthread_mutex_unlock(&dbt_lock);
+        return;
+    }
+    int hit = g_dbt.hits[t_dbt];
+    if (hit < g_dbt.limit) g_dbt.hits[t_dbt] = hit + 1;
+    pthread_mutex_unlock(&dbt_lock);
+    if (hit >= g_dbt.limit) return;
+    const uint8_t *k = g_dbt.key[t_dbt];
+    LOG("[drawbt] vs %02x%02x%02x%02x%02x%02x%02x%02x count %d (%d) frame %llu", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], count, hit + 1, (unsigned long long)dm_guest_frame());
     void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0));
 }
 NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
@@ -1217,6 +1312,7 @@ NVN(nvnCommandBufferDrawArrays, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, 
 NVN(nvnCommandBufferDrawArraysIndirect, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNbufferAddress ind) { rec_draw(c, (p_draw){pr, 0, 0, 1, 0, ind}); }
 NVN(nvnCommandBufferDrawElementsInstanced, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib,
     int bv, int bi, int inst) {
+    if (g_dbt.on > 0 && g_dbt.count) { uint64_t a21, a24; __asm__ volatile("mov %0, x21\n\tmov %1, x24" : "=r"(a21), "=r"(a24)); t_gx21 = a21; t_gx24 = a24; }   // the caller's x21 / x24 (DM_DRAW_OBJ range lists; the thunk is a tail jump)
     rec_draw_idx(c, (p_draw_idx){pr, it, n, bv, bi, inst, ib});
 }
 NVN(nvnCommandBufferDispatchCompute, void, NVNcommandBuffer *c, int x, int y, int z) {
@@ -1474,7 +1570,7 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     return 1;
 }
 NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { return ((const win_t *)w)->interval; }   // Link's Awakening reads it back every frame
-NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) { if (((win_t *)w)->interval != v) { LOG("[nvn] the game sets present interval %d → %d", ((win_t *)w)->interval, v); if (getenv("DM_ITV_BT")) { void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); } } ((win_t *)w)->interval = v; }
+NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) { if (((win_t *)w)->interval != v) { { uint64_t dm_guest_frame(void); LOG("[nvn] the game sets present interval %d → %d (frame %llu)", ((win_t *)w)->interval, v, (unsigned long long)dm_guest_frame()); } if (getenv("DM_ITV_BT")) { void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); } } ((win_t *)w)->interval = v; }
 NVN(nvnWindowSetCrop, void, NVNwindow *w, int x, int y, int ww, int hh) {
     win_t *o = (win_t *)w; int v[4] = {x, y, ww, hh};
     if (memcmp(o->crop, v, sizeof v)) LOG("[nvn] WindowCrop %d,%d %dx%d", x, y, ww, hh);
@@ -2008,6 +2104,7 @@ static void present_now(win_t *o, int idx) {
 }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     (void)q; win_t *o = (win_t *)w; o->presents++;
+    { static int pf = -1; if (pf < 0) { const char *e = getenv("DM_NVN_PRESENT_FINISH"); pf = e && atoi(e) > 0; if (pf) LOG("DM_NVN_PRESENT_FINISH: each present waits until the GPU has finished all work (test)"); } if (pf) mtl_finish(); }   // test: no GPU work outstanding past a present
     if (o->presents == 300) { void dm_focus_boot_done(void); dm_focus_boot_done(); }   // the game sees its real focus state from here on (hle_oe.c boot_hold)
     dm_fps_lock_tick(); dm_ue_cvar_tick();
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 4), (uint32_t)dm_movie_playing(), __ATOMIC_RELAXED);   // the stubs' copy of the movie state (hle.h)
@@ -2479,7 +2576,11 @@ NVN(nvnDeviceGetTextureHandle, NVNtextureHandle, const NVNdevice *d, int tex, in
 // Handle for texel fetches only (Monster Hunter Rise): a fetch reads the texture descriptor and no sampler, so the handle is the texture ID with sampler ID 0
 NVN(nvnDeviceGetTexelFetchHandle, NVNtextureHandle, const NVNdevice *d, int tex) { (void)d; return (NVNtextureHandle)(uint64_t)(uint32_t)tex; }
 // Convert the raw 614.4 MHz report to ns on the same guest clock as GetCurrentTimestampInNanoseconds.
-NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNcounterData *c) { (void)d; return nvn_timestamp_to_ns(c->timestamp); }
+// DM_TS_LOG=1 (diagnostic): each conversion the game asks for, with the frame, the time relative to now and the record address, to see what GPU times the game measures
+NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNcounterData *c) { (void)d; uint64_t r = nvn_timestamp_to_ns(c->timestamp);
+    static int lg = -1; if (lg < 0) { const char *e = getenv("DM_TS_LOG"); lg = e && atoi(e) > 0; }
+    if (lg) { uint64_t dm_guest_frame(void); LOG("[ts] frame %llu rec %#llx ns %llu age %.3f ms", (unsigned long long)dm_guest_frame(), (unsigned long long)(uintptr_t)c, (unsigned long long)r, ((double)guest_ns() - (double)r) / 1e6); }
+    return r; }
 // Current GPU time (ns): the same clock as the counter timestamps -- the guest clock (guest_ns, nvn_mtl.m gpu_ticks)
 NVN(nvnDeviceGetCurrentTimestampInNanoseconds, uint64_t, const NVNdevice *d) { (void)d; return guest_ns(); }
 NVN(nvnDeviceRegisterFastClearColor, NVNboolean, NVNdevice *d, const float *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }

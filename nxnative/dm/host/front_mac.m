@@ -501,6 +501,10 @@ void front_run(void (*guest)(void)) {
             if (e.window != win) return e;   // Only swallow keys for the game window; other windows such as the software keyboard input box receive typing as usual
             if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand)) return e;   // ⌘ shortcuts go to the menu; a key released while ⌘ is held still reaches the game, or it would stay pressed
             if (e.keyCode == 18) { if (e.type == NSEventTypeKeyDown && !e.isARepeat) overlay_cycle(); return nil; }   // key 1: the overlay's next mode (not a game button)
+            if (e.keyCode == 20 && getenv("DM_BURST_KEY")) {   // key 3 with DM_BURST_KEY=<folder> (diagnostic, off by default): screenshots + pass dumps of the next 90 frames into <folder>/<time>/ (the DM_CTL burst command)
+                if (e.type == NSEventTypeKeyDown && !e.isARepeat) { void dm_gfx_shot_burst(long n, const char *dir); int mkdir(const char *, unsigned short); char d[1024]; snprintf(d, sizeof d, "%s/%ld", getenv("DM_BURST_KEY"), (long)time(NULL)); mkdir(d, 0755); dm_gfx_shot_burst(90, d); }
+                return nil;
+            }
             if (e.keyCode == 19 || (e.keyCode == 53 && g_panel)) { if (e.type == NSEventTypeKeyDown && !e.isARepeat) panel_toggle(); return nil; }   // key 2 (or Esc while it is open): the settings panel
             if (g_panel) return nil;   // the panel is open: no keys reach the game
             if (!e.isARepeat) on_key(e, e.type == NSEventTypeKeyDown);
