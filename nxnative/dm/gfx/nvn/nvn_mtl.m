@@ -12153,9 +12153,14 @@ static CAFrameRateRange link_range(int mode) {
 // presents one 120 Hz refresh late and the link skips its next tick, though the callbacks run on time and no GPU work is in the way; the frame step read the late frames as load
 // and stepped to 20 fps on frames costing 0.1-0.6 vsyncs, and the game presented 15 frames a second (issues #347, #348). Latency 2 gives 33 ms and removed most of the misses on
 // both machines, for one more frame of input lag in fullscreen only. A workaround: why the system misses at 16 ms is not known (docs/reference/frame-rate.md)
+// DM_PRESENT_LATENCY_BY_SCREEN (on by default; 0 = latency 2 in fullscreen on every screen): latency 2 only where the misses were seen, screens that change their refresh rate
+// on their own (ProMotion, adaptive sync); a fixed-rate screen (a 60 Hz monitor) gets 1 as a window does. Mario Kart World fullscreen on a 60 Hz 4K monitor with MetalFX: at
+// latency 2 the game's frame-rate controller switched to 30 fps pacing 6,995 times in 30 minutes (race median 33 fps); at 1, 34 times (race median 60 fps, the window's figures)
 __attribute__((weak)) int front_fullscreen(void) { return 0; }   // front_mac.m; graphics unit tests and iOS have none
-static int link_latency(void) { return g_present_latency > 0 ? g_present_latency : front_fullscreen() ? 2 : 1; }
-static const char *link_latency_why(void) { return g_present_latency > 0 ? "DM_PRESENT_LATENCY" : front_fullscreen() ? "fullscreen" : "window"; }
+__attribute__((weak)) int front_screen_vrr(void) { return 1; }   // front_mac.m; unknown = keep latency 2 in fullscreen
+static int link_by_screen(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_PRESENT_LATENCY_BY_SCREEN"); on = !(e && *e == '0'); } return on; }
+static int link_latency(void) { return g_present_latency > 0 ? g_present_latency : front_fullscreen() ? (link_by_screen() && !front_screen_vrr() ? 1 : 2) : 1; }
+static const char *link_latency_why(void) { return g_present_latency > 0 ? "DM_PRESENT_LATENCY" : !front_fullscreen() ? "window" : link_by_screen() && !front_screen_vrr() ? "fullscreen on a fixed-rate screen" : "fullscreen"; }
 static int g_link_mode = 1;   // Current mode of the display link object: 1 / 2 same as g_dm_present_link, 3 = power-saving mode 30 Hz
 static void *link_main(void *arg) {   // Display link thread: started when switching to display-link mode, exits when switching back to 0
     (void)arg;

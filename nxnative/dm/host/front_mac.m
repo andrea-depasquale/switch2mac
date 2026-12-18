@@ -31,6 +31,9 @@ static int g_input_on = 1;   // main thread: the game window is key, so its keyb
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
 static _Atomic int g_screen_fps;   // the window's screen's maximumFramesPerSecond, kept up to date when the window moves to another screen
 int front_screen_max_fps(void) { return g_screen_fps; }
+static _Atomic int g_screen_vrr = 1;   // the window's screen changes its refresh rate on its own (ProMotion, adaptive sync): nvn_mtl.m link_latency keeps frame latency 2 in fullscreen there
+int front_screen_vrr(void) { return g_screen_vrr; }
+static int screen_vrr(NSScreen *s) { return s && s.maximumRefreshInterval > s.minimumRefreshInterval * 1.01; }
 static _Atomic int g_fullscreen;   // the window is in fullscreen (set when it has entered and when it has left)
 int front_fullscreen(void) { return g_fullscreen; }   // nvn_mtl.m link_latency: frame latency 2 in fullscreen
 // The screen's refresh rate matched to the game's frame rate in fullscreen (front_screen_match, from PR #79; DM_SCREEN_MATCH=0 turns it off). 60 fps on a 144 Hz screen cannot be paced
@@ -38,6 +41,22 @@ int front_fullscreen(void) { return g_fullscreen; }   // nvn_mtl.m link_latency:
 // the frame interval jumping between them. In fullscreen, a screen whose rate is not a multiple of the game's switches to the mode of the same size with the highest rate that is (144 → 120 Hz
 // for 60 and 30 fps), for this app only: macOS switches it back when the host quits, crashes included, and leaving fullscreen or that screen switches it back at once. A window keeps the
 // screen's rate, because the switch changes the whole screen for every app and most external screens go black for a second or more. A screen with no such mode keeps the virtual ticks
+// DM_FULLSCREEN_STYLE (auto by default; borderless; native = macOS's own fullscreen in its own Space). Borderless: a window covering the screen, menu bar and Dock hidden.
+// On a ProMotion screen macOS's fullscreen showed Mario Kart World at 40 fps (frame latency 2) or 30 (latency 1) with the GPU at 8-10 ms a frame, most frames shown a refresh late;
+// the same screen with the window maximized held 60, and so did this borderless window (9 minutes of racing at 60.0, no frame shown late). It keeps the window's way of showing frames
+// (the display link's latency stays at the window's 1). The green button, ⌃⌘F, the settings panel and DM_FULLSCREEN=1 use it. On a fixed-rate 60 Hz 4K monitor
+// it did worse (15-28 fps; GPU time 27 ms where macOS's fullscreen measured 9-14), where macOS's fullscreen at latency 1 held 60: auto takes borderless on screens that change their
+// refresh rate on their own (ProMotion, adaptive sync) and macOS's fullscreen on the others
+static int g_fs_bl;   // main thread: the borderless fullscreen is on
+static NSRect g_fs_frame; static NSWindowStyleMask g_fs_mask;   // the window's frame and style before it
+static int fs_style(void) {   // 0 auto, 1 borderless, 2 native
+    static int st = -1; if (st < 0) { const char *e = getenv("DM_FULLSCREEN_STYLE"); st = e && !strcmp(e, "borderless") ? 1 : e && !strcmp(e, "native") ? 2 : 0; if (st) LOG("front end: fullscreen style %s (DM_FULLSCREEN_STYLE)", st == 1 ? "borderless" : "native"); }
+    return st;
+}
+static int fs_borderless(void) { return fs_style() == 1 || (fs_style() == 0 && g_screen_vrr); }   // for the screen the window is on now
+@interface DmWindow : NSWindow   // the window's fullscreen command (green button, menu) goes through fs_toggle; a borderless window takes keys too
+- (void)nativeToggleFullScreen;
+@end
 static NSWindow *g_win; static _Atomic int g_match_want;   // the game's window; the frame rate to match (0 = not known yet), written by the present thread only
 static CGDirectDisplayID g_match_id; static CGDisplayModeRef g_match_orig;   // main thread: the screen this host switched and its own mode (NULL = none switched)
 static double mode_hz(CGDisplayModeRef m) { double hz = CGDisplayModeGetRefreshRate(m); return hz > 0 ? hz : 0; }   // 0 = not known (older built-in screens report none)
@@ -55,9 +74,26 @@ static void screen_match_restore(int on_it) {   // main thread: the screen this 
     if (r == kCGErrorSuccess && on_it && hz > 0) g_screen_fps = (int)round(hz);
     CGDisplayModeRelease(g_match_orig); g_match_orig = NULL;
 }
+#define DM_HAS_BORDERLESS_FULLSCREEN 1
+static int front_window_full(void) { return g_fs_bl || (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0; }
+static void screen_match_apply(void);
+static void fs_toggle(void) {   // main thread: fullscreen on or off, in the style DM_FULLSCREEN_STYLE picks
+    NSWindow *w = g_win; if (!w) return;
+    if (!g_fs_bl && (!fs_borderless() || (w.styleMask & NSWindowStyleMaskFullScreen))) { [(DmWindow *)w nativeToggleFullScreen]; return; }
+    if (!g_fs_bl) {
+        NSScreen *scr = w.screen ?: NSScreen.mainScreen; g_fs_frame = w.frame; g_fs_mask = w.styleMask; g_fs_bl = 1;
+        NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+        w.styleMask = NSWindowStyleMaskBorderless; [w setFrame:scr.frame display:YES]; [w makeKeyAndOrderFront:nil];
+        LOG("front end: borderless fullscreen on (DM_FULLSCREEN_STYLE; a screen that changes its refresh rate on its own), %.0fx%.0f points", scr.frame.size.width, scr.frame.size.height);
+    } else {
+        g_fs_bl = 0; NSApp.presentationOptions = NSApplicationPresentationDefault;
+        w.styleMask = g_fs_mask; [w setFrame:g_fs_frame display:YES]; [w makeKeyAndOrderFront:nil]; LOG("front end: borderless fullscreen off");
+    }
+    g_layer.contentsScale = w.backingScaleFactor; screen_match_apply();
+}
 static void screen_match_apply(void) {   // main thread: on a new frame rate, on entering and leaving fullscreen and on a move to another screen
     static int off = -1; if (off < 0) { const char *e = getenv("DM_SCREEN_MATCH"); off = e && !strcmp(e, "0"); if (off) LOG("front end: the screen keeps its refresh rate in fullscreen too (DM_SCREEN_MATCH=0)"); }
-    NSScreen *scr = g_win.screen; int want = g_match_want, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    NSScreen *scr = g_win.screen; int want = g_match_want, full = front_window_full();
     CGDirectDisplayID id = scr ? [scr.deviceDescription[@"NSScreenNumber"] unsignedIntValue] : kCGNullDirectDisplay;
     if (g_match_orig && (!full || id != g_match_id)) screen_match_restore(id == g_match_id);
     if (off || !full || want <= 0 || !scr) return;
@@ -212,6 +248,16 @@ static void pads_start(void) {
 
 // Mouse as a single-point touchscreen (front.h dm_touch_set): left button down / drag = finger 0, release = lifted. The content view takes the clicks,
 // not a window-wide event monitor, so clicks on the title bar, the window buttons and the resize edges still reach AppKit.
+@implementation DmWindow
+- (void)toggleFullScreen:(id)sender { (void)sender; fs_toggle(); }
+- (void)nativeToggleFullScreen { [super toggleFullScreen:nil]; }
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+@interface DmFsTarget : NSObject @end   // ⌃⌘F
+@implementation DmFsTarget
+- (void)toggleFull:(id)sender { (void)sender; fs_toggle(); }
+@end
 @interface DmGameView : NSView @end
 @implementation DmGameView
 - (void)mouseDown:(NSEvent *)e { [self mouseDragged:e]; }
@@ -413,7 +459,7 @@ static NSString *setting_value(NSDictionary *s) {
     if ([v isEqual:s[@"default"]]) [u removeObjectForKey:key]; else [u setObject:v forKey:key];
     LOG("front end: setting %s = %s (%s)", env.UTF8String, v.UTF8String, u ? "saved for the next launch" : "not saved: no app preferences");
     if ([env isEqual:@"DM_OVERLAY"]) overlay_set([v isEqual:@"off"] ? 0 : [v isEqual:@"detailed"] ? 2 : 1);
-    if ([env isEqual:@"DM_FULLSCREEN"] && ([v isEqual:@"1"] != ((g_win.styleMask & NSWindowStyleMaskFullScreen) != 0))) [g_win toggleFullScreen:nil];
+    if ([env isEqual:@"DM_FULLSCREEN"] && ([v isEqual:@"1"] != front_window_full())) fs_toggle();
 }
 - (void)mouseDown:(NSEvent *)e { (void)e; }   // clicks on the panel's background do not reach the game
 @end
@@ -452,7 +498,7 @@ void front_run(void (*guest)(void)) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         NSRect r = NSMakeRect(0, 0, 1280, 720);
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:r
+        NSWindow *win = [[DmWindow alloc] initWithContentRect:r
                                                     styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
                                                       backing:NSBackingStoreBuffered defer:NO];
         win.title = @DM_GAME_NAME;   // the game profile's name (game name label)
@@ -470,8 +516,12 @@ void front_run(void (*guest)(void)) {
         const char *ov = getenv("DM_OVERLAY"); g_ov_mode = ov && !strcmp(ov, "off") ? 0 : ov && !strcmp(ov, "detailed") ? 2 : 1;
         g_ov = [[DmOverlay alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)]; [v addSubview:g_ov]; [g_ov refreshWithCPU:0];
         [win center];
+        // DM_WINDOW_SCREEN=<n> (off by default): open the window centred on screen n of NSScreen.screens (0 = the main screen, 1 = the next one), e.g. a second monitor for an unattended run
+        if (getenv("DM_WINDOW_SCREEN")) { int n = atoi(getenv("DM_WINDOW_SCREEN")); NSArray<NSScreen *> *ss = NSScreen.screens;
+            if (n >= 0 && n < (int)ss.count) { NSRect vf = ss[n].visibleFrame, wf = win.frame; [win setFrameOrigin:NSMakePoint(NSMidX(vf) - wf.size.width / 2, NSMidY(vf) - wf.size.height / 2)]; LOG("front end: window on screen %d of %lu (DM_WINDOW_SCREEN)", n, (unsigned long)ss.count); }
+            else LOG("[RED] DM_WINDOW_SCREEN=%d: only %lu screens", n, (unsigned long)ss.count); }
         [win makeKeyAndOrderFront:nil];
-        g_screen_fps = (int)(win.screen ?: NSScreen.mainScreen).maximumFramesPerSecond;
+        g_screen_fps = (int)(win.screen ?: NSScreen.mainScreen).maximumFramesPerSecond; g_screen_vrr = screen_vrr(win.screen ?: NSScreen.mainScreen);
         g_win = win;
         [NSApp activateIgnoringOtherApps:YES];
         // A host another process starts (scripts/regress.py) is not activated (its focus state stays 2), so its window opened wherever it landed in the window order, and behind
@@ -486,10 +536,11 @@ void front_run(void (*guest)(void)) {
         [[bar addItemWithTitle:@"" action:nil keyEquivalent:@""] setSubmenu:app];
         [app addItemWithTitle:@"Quit " DM_GAME_NAME action:@selector(terminate:) keyEquivalent:@"q"];
         [[bar addItemWithTitle:@"Window" action:nil keyEquivalent:@""] setSubmenu:wm];
-        [wm addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+        static DmFsTarget *fst; fst = [DmFsTarget new];
+        NSMenuItem *fsi = [wm addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFull:) keyEquivalent:@"f"]; fsi.target = fst; fsi.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
         NSApp.mainMenu = bar;
         const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
-        if (fs && strcmp(fs, "0")) dispatch_async(dispatch_get_main_queue(), ^{ [win toggleFullScreen:nil]; });
+        if (fs && strcmp(fs, "0")) dispatch_async(dispatch_get_main_queue(), ^{ fs_toggle(); });
         for (NSNotificationName nm in @[GCControllerDidConnectNotification, GCControllerDidDisconnectNotification])
             [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
                 GCController *c = n.object; int conn = n.name == GCControllerDidConnectNotification;
@@ -511,11 +562,11 @@ void front_run(void (*guest)(void)) {
         // Lifecycle (hle.h / dm.h): focus lost → 2, focus regained → 1; minimized → 3 + audio paused + GPU suspended, restored → resume (followed by focus regained → 1).
         // Input is released when the window stops being key (and when it is minimized) and taken up again when it is key again
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; if (win.screen) { g_screen_fps = (int)win.screen.maximumFramesPerSecond; g_layer.contentsScale = win.backingScaleFactor; } screen_match_apply(); }];
+        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; if (win.screen) { g_screen_fps = (int)win.screen.maximumFramesPerSecond; g_screen_vrr = screen_vrr(win.screen); g_layer.contentsScale = win.backingScaleFactor; } screen_match_apply(); }];
         // Entering and leaving fullscreen: the layer is layer-backed, so its frame (and with it the drawable) follows the
         // content view by itself; only the scale factor has to be carried over to the screen the window ended up on. The screen's rate is matched in fullscreen only (screen_match_apply)
-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 1; g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); }];
-        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); }];
+        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 1; LOG("front end: macOS fullscreen on"); g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); }];
+        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; LOG("front end: macOS fullscreen off"); g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); }];
         [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_release(); if (!win.miniaturized) dm_focus_set(2); }];
         [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_resume(); dm_focus_set(1); }];
         [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_release(); dm_focus_set(3); dm_audio_suspend(1); dm_gfx_suspend(1); }];
