@@ -73,11 +73,13 @@ static int g_applets; static _Atomic int g_seen = 1; static pthread_mutex_t g_se
 // (main+0x26380c4) reads a global (main+0x33e54b0) that is still null during boot: with another window active at launch the host reported OutOfFocus first and the game crashed (sig 11)
 static _Atomic int g_boot_hold = -1;
 static int boot_hold(void) { int h = atomic_load(&g_boot_hold); if (h < 0) { const char *e = getenv("DM_FOCUS_BOOT_HOLD"); h = !(e && !strcmp(e, "0")); int exp = -1; atomic_compare_exchange_strong(&g_boot_hold, &exp, h); h = atomic_load(&g_boot_hold); } return h; }
+// DM_FOCUS_IGNORE=1 (off by default; for scripted tests on a Mac someone is using): the game always sees its window in focus, so another app in front does not pause its menus
+static int focus_ignore(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FOCUS_IGNORE"); v = e && !strcmp(e, "1"); if (v) LOG("oe: window focus ignored (DM_FOCUS_IGNORE)"); } return v; }
 static void focus_sync(int applets) {   // applets: +1 an applet opens, -1 one closes, 0 the front end's state changed
     pthread_mutex_lock(&g_seen_lock);
     g_applets += applets;
     if (g_applets < 0) die("dm_applet_leave without dm_applet_enter");
-    int w = boot_hold() ? 1 : atomic_load(&g_focus), s = w == 1 && g_applets ? 2 : w, changed = atomic_exchange(&g_seen, s) != s;
+    int w = boot_hold() || focus_ignore() ? 1 : atomic_load(&g_focus), s = w == 1 && g_applets ? 2 : w, changed = atomic_exchange(&g_seen, s) != s;
     pthread_mutex_unlock(&g_seen_lock);
     if (!changed) return;   // pushed outside the lock: 15 only says "query the state again", so pushes from two threads need no order
     LOG("oe focus state → %d%s", s, applets > 0 ? " (library applet open)" : applets < 0 ? " (library applet closed)" : "");

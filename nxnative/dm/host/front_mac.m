@@ -17,6 +17,7 @@
 #include "haptics_apple.h"
 #include "motion_apple.h"
 #include "motion_pro_mac.h"
+#include "joycon_split_mac.h"
 #include "pad_apple.h"
 #include <signal.h>
 #include <math.h>
@@ -161,7 +162,7 @@ static void pads_changed(GCController *gone) {
         return;
     }
     NSArray<GCController *> *now = GCController.controllers; char nb[16];
-    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || ![now containsObject:g_held[p]])) {
+    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || ![now containsObject:g_held[p]] || jc_skips(g_held[p].productCategory))) {   // gone, or a Joy-Con whose halves are players now
         npad_name(p, nb, sizeof nb); LOG("controller '%s' disconnected: player %d (npad %s) is free", pad_name(g_held[p]), p + 1, nb);
         g_held[p].extendedGamepad.valueChangedHandler = nil;
         dm_motion_detach(g_held[p], p);
@@ -170,6 +171,7 @@ static void pads_changed(GCController *gone) {
         dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
     }
     for (GCController *c in now) if (c.extendedGamepad && c != gone && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) {
+        if (jc_skips(c.productCategory)) { pad_keep_system_buttons(c); continue; }   // DM_JOYCON_SPLIT: its halves are players of their own (joycon_split_mac.h)
         int p = pad_slot_take(&g_slots, (__bridge const void *)c, pad_name(c));
         if (p < 0) { LOG("controller '%s' connected: all %d players are taken, not used", pad_name(c), DM_PLAYERS); continue; }
         g_held[p] = c; pad_keep_system_buttons(c);
@@ -180,6 +182,7 @@ static void pads_changed(GCController *gone) {
     }
     dm_pad_players(pad_slot_mask(&g_slots));
     pro_players_changed(gone);
+    jc_haptics();   // a controller came or went: each Joy-Con half keeps its own rumble route
 }
 // Focus: a window that is no longer key sees no key-up, mouse-up or controller release, so whatever is held when it loses focus (another app, the text box, minimized) would
 // stay pressed in the game. The front end releases only what it pressed itself: scripted buttons and sticks have their own path, and the touch is also DM_KEYS / DM_CTL's (hle_hid.c).
@@ -192,13 +195,16 @@ static void input_release(void) {
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
     if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad) { dm_pad_set(0, 0, 0, 0, 0); break; } }
     else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    jc_active(0);
 }
 static void input_resume(void) {
     g_input_on = 1;
     dm_motion_pro_active(1);
     if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad) pad_read(c.extendedGamepad); }
     else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p].extendedGamepad) pad_read(g_held[p].extendedGamepad);
+    jc_active(1);
 }
+static void jc_players(void) { dm_pad_players(pad_slot_mask(&g_slots)); }
 static void pads_start(void) {
     const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
     e = getenv("DM_KBD_PLAYER"); g_kbd_own = !g_merge && e && !strcmp(e, "own");
@@ -206,6 +212,7 @@ static void pads_start(void) {
     if (g_kbd_own) pad_slot_take(&g_slots, &kbd, "keyboard");   // holds player 1 for good
     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : g_kbd_own ? "the keyboard is player 1, each controller a player of its own from player 2 on (DM_KBD_PLAYER=own)"
                                                                            : "each controller is a player of its own, the keyboard plays with player 1");
+    if (!g_merge) jc_start(&g_slots, jc_players);   // before the first pads_changed, which then leaves the Joy-Con to it
     pads_changed(nil);
     dm_motion_pro_start(pro_devices_changed);
 }
@@ -412,6 +419,7 @@ static NSString *setting_value(NSDictionary *s) {
     NSString *env = s[@"env"]; NSUserDefaults *u = settings_store(); NSString *key = [@"launcher." stringByAppendingString:env];
     if ([v isEqual:s[@"default"]]) [u removeObjectForKey:key]; else [u setObject:v forKey:key];
     LOG("front end: setting %s = %s (%s)", env.UTF8String, v.UTF8String, u ? "saved for the next launch" : "not saved: no app preferences");
+    if ([env isEqual:@"DM_JOYCON_SPLIT"] && !g_merge) { jc_set([v isEqual:@"1"]); pads_changed(nil); }   // at once, not only from the next launch
     if ([env isEqual:@"DM_OVERLAY"]) overlay_set([v isEqual:@"off"] ? 0 : [v isEqual:@"detailed"] ? 2 : 1);
     if ([env isEqual:@"DM_FULLSCREEN"] && ([v isEqual:@"1"] != ((g_win.styleMask & NSWindowStyleMaskFullScreen) != 0))) [g_win toggleFullScreen:nil];
 }

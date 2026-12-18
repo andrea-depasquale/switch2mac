@@ -31,6 +31,9 @@ _Static_assert(sizeof(NpadState) == 0x28, "NpadState");
 // their own path because a connected controller publishes its whole state on every change (a DualShock 4's sticks change all the time), which overwrote them on the shared one;
 // the separate paths also keep scripted input out of DM_REC, which records the physical ones (rec_read)
 static _Atomic uint64_t g_btn, g_axes, g_latch, g_sc_btn, g_sc_axes, g_sc_latch, g_pad_btn[DM_PLAYERS], g_pad_axes[DM_PLAYERS], g_pad_latch[DM_PLAYERS];
+static _Atomic uint64_t g_tp_btn[DM_PLAYERS];   // DM_CTL "p<n>:<keys>": held for test player n only (its own settings menu, while the others' stay as they are)
+static _Atomic uint64_t g_tp_latch[DM_PLAYERS];   // DM_TEST_PLAYERS: the scripted presses each test player has not read yet
+static uint32_t test_players(void);
 static _Atomic int64_t g_sampling = 1 << 16;   // starts high so the history entries below the newest keep positive sampling numbers
 static uint64_t pack(int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     return (uint64_t)(uint16_t)lx | (uint64_t)(uint16_t)ly << 16 | (uint64_t)(uint16_t)rx << 32 | (uint64_t)(uint16_t)ry << 48;
@@ -60,6 +63,7 @@ void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t 
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(0, buttons, lx, ly, rx, ry); }
 static void script_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     uint64_t old = atomic_exchange(&g_sc_btn, buttons); atomic_fetch_or(&g_sc_latch, buttons & ~old); atomic_store(&g_sc_axes, pack(lx, ly, rx, ry));
+    for (int p = 1; p < DM_PLAYERS; p++) if (test_players() >> p & 1) atomic_fetch_or(&g_tp_latch[p], buttons & ~old);   // DM_TEST_PLAYERS copy the scripted presses
     shake_note();
 }
 uint64_t dm_input_samples(void) { return (uint64_t)atomic_load(&g_sampling); }
@@ -240,6 +244,12 @@ static void *ctl_main(void *arg) {
                     dm_touch_script(NULL, 0); continue;
                 }
                 key_step st = {0, 0.15, 0}; char *h = strchr(line, '~'); if (h) { *h = 0; st.hold = atof(h + 1); }
+                if (line[0] == 'p' && line[1] >= '2' && line[1] <= '0' + DM_PLAYERS && line[2] == ':') {   // "p2:Right~0.3": that test player only (DM_TEST_PLAYERS)
+                    int pl = line[1] - '1'; parse_keys(line + 3, &st);
+                    if (!(test_players() >> pl & 1)) { LOG("[RED] DM_CTL p%d: is not a test player (DM_TEST_PLAYERS)", pl + 1); continue; }
+                    LOG("DM_CTL: player %d press %#llx (hold %.2f s)", pl + 1, (unsigned long long)st.btn, st.hold);
+                    atomic_store(&g_tp_btn[pl], st.btn); atomic_fetch_or(&g_tp_latch[pl], st.btn); usleep((useconds_t)(st.hold * 1e6)); atomic_store(&g_tp_btn[pl], 0); continue;
+                }
                 parse_keys(line, &st);
                 LOG("DM_CTL: press %#llx (hold %.2f s)", (unsigned long long)st.btn, st.hold);
                 if (st.tap) { dm_touch t = {0, st.tx, st.ty}; dm_touch_script(&t, 1); }
@@ -295,11 +305,33 @@ static void note_merged(void) {   // logs the players whose npad the game does n
         else LOG("hid: player %d's controller is not used: the game supports no npad %d", p + 1, p);
     }
 }
+// DM_PAD_HOLD (on by default; 0 = off): a player whose controller went away stays connected for the game, with nothing pressed, until the host quits. A game in a match reacts
+// to a lost controller by stopping play (Mario Kart World offers only "Return to title"); held, the next controller to connect takes that player (the lowest free slot,
+// pad_slots.h) and play goes on, as a swap of controllers should. The cost: the game counts a held player as present in its own controller screens
+static uint32_t held_players(uint32_t mask) {
+    static int on = -1; static _Atomic uint32_t held;
+    if (on < 0) { const char *e = getenv("DM_PAD_HOLD"); on = !(e && *e == '0'); }
+    if (!on) return mask;
+    uint32_t h = atomic_fetch_or(&held, mask) | mask;
+    if (h & ~mask) { static _Atomic uint32_t told; if ((atomic_exchange(&told, h & ~mask)) != (h & ~mask)) for (int p = 1; p < DM_PLAYERS; p++) if ((h & ~mask) >> p & 1) LOG("hid: player %d has no controller: held connected for the game until one connects (DM_PAD_HOLD=0: off)", p + 1); }
+    return h;
+}
+// DM_TEST_PLAYERS=<n> (off by default; for tests): players 2..n are connected from the start with controllers that copy the scripted presses (DM_CTL, DM_KEYS), so a
+// split-screen race can be started and measured from the control file: all players confirm and drive together
+static uint32_t test_players(void) {
+    static int n = -1; if (n < 0) { const char *e = getenv("DM_TEST_PLAYERS"); n = e ? atoi(e) : 0; if (n > DM_PLAYERS) n = DM_PLAYERS; if (n > 1) LOG("hid: players 2 to %d connected with idle controllers (DM_TEST_PLAYERS)", n); }
+    return n > 1 ? (1u << n) - 1 : 0;
+}
+__attribute__((constructor)) static void test_players_init(void) { atomic_fetch_or(&g_players, test_players()); }
 void dm_pad_players(uint32_t mask) {
-    mask = (mask | 1u) & ((1u << DM_PLAYERS) - 1);
+    mask |= test_players();
+    for (int p = 1; p < DM_PLAYERS; p++) if (!(mask >> p & 1)) {
+        dm_pad_set_player(p, 0, 0, 0, 0, 0);
+        atomic_store(&g_pad_latch[p], 0);   // a disconnected player must not deliver an unread button press
+    }
+    mask = held_players((mask | 1u) & ((1u << DM_PLAYERS) - 1));
     uint32_t old = atomic_exchange(&g_players, mask);
     for (int p = 1; p < DM_PLAYERS; p++) if ((old ^ mask) >> p & 1) {
-        if (!(mask >> p & 1)) dm_pad_set_player(p, 0, 0, 0, 0, 0);   // a controller that went away leaves nothing pressed
         if (atomic_load(&g_ids_supported) & id_bit((uint32_t)p)) style_changed((uint32_t)p);
     }
     note_merged();
@@ -429,6 +461,9 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     if (!pl) {   // the physical sources so far (DM_REC records them, DM_BTN_SHAKE only from player 1's own controller and the keyboard, as shake_note), then the scripted path
         if (atomic_load_explicit(&g_rec_on, memory_order_relaxed)) rec_read((b & 0xffffull) | ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE), a);
         b |= atomic_load(&g_sc_btn) | atomic_exchange(&g_sc_latch, 0);
+        uint64_t c = atomic_load(&g_sc_axes); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
+    } else if (test_players() >> pl & 1) {   // a test player: the scripted path too, so all of them confirm and drive with player 1
+        b |= atomic_load(&g_sc_btn) | atomic_load(&g_tp_btn[pl]) | atomic_exchange(&g_tp_latch[pl], 0);
         uint64_t c = atomic_load(&g_sc_axes); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
     }
     s->lx = a[0]; s->ly = a[1]; s->rx = a[2]; s->ry = a[3];

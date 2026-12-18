@@ -38,10 +38,11 @@
 static dispatch_queue_t queue;
 static NSMutableArray<DmRumbleChannel *> *channels[DM_PLAYERS];
 static GCController *controllers[DM_PLAYERS];
+static NSString *localities_of[DM_PLAYERS];   // a player driven by one locality of its controller (a Joy-Con half: dm_haptics_apple_controller_at), else nil
 #if TARGET_OS_IPHONE
 static BOOL phoneSupported;
 #endif
-static float gain = 1;
+static float gain = TARGET_OS_IPHONE ? 1 : 3;   // The split Joy-Con halves were barely felt at 1 on Mac.
 static pthread_mutex_t routeLock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned errors;
 static NSTimeInterval now(void) {
@@ -67,8 +68,13 @@ static CHHapticPattern *simple_pattern(dm_haptic_level level, NSError **error) {
 // DM_RUMBLE_MIN (0 to 0.9, default 0): controller levels below it stay silent and the rest is stretched over the full range. On a Joy-Con's
 // resonant actuator a game's quiet texture is felt as texture; on rotating motors it is rumble that never lets up (Mario Kart 8 Deluxe holds its
 // low band at 0.1-0.4 all race long: 0.45 leaves crashes and drifts). The mapping stays linear by default: the opposite need, low levels that
-// rotating motors do not render at all (Breath of the Wild's charged attack on an Xbox controller), is open (docs/reference/services.md)
+// rotating motors do not render at all, is handled by DM_RUMBLE_FLOOR below.
 static float rumble_min;
+// DM_RUMBLE_FLOOR (0 to 0.6, default 0.25; 0 = off): a controller played through GameController (an Xbox or other controller with rotating motors) gets any rumble
+// at least this strong, the rest stretched above it. Its motors do not turn at the low levels a game sends for most of its effects (Mario Kart World: the Xbox
+// controller was never felt while the Joy-Con halves next to it rumbled). Not for the Joy-Con halves (jc_apply), whose actuators render low levels
+static float rumble_floor = TARGET_OS_IPHONE ? 0 : 0.25f;
+static float floor_level(float x) { return x > 0 ? rumble_floor + (1 - rumble_floor) * x : 0; }
 static float controller_level(float x) {
     x = isfinite(x) ? fmaxf(0, fminf(1, x)) : 0;
     return x <= rumble_min ? 0 : (x - rumble_min) / (1 - rumble_min);
@@ -159,7 +165,7 @@ static void report(NSError *e, NSString *target, const char *stage) {
     return YES;
 }
 - (void)apply:(dm_haptic_level)level {
-    if ([self.target hasPrefix:@"controller"]) level.intensity = controller_level(level.intensity);
+    if ([self.target hasPrefix:@"controller"]) level.intensity = floor_level(controller_level(level.intensity));
     uint64_t silence = ++self.silenceGeneration;
     NSError *error = nil;
     self.level = level;
@@ -273,6 +279,52 @@ static void ds4_release(int p) {
     if (o->dev && (o->sent[0] || o->sent[1]) && !o->motor[0] && !o->motor[1]) ds4_send(self.player);
 }
 @end
+// A Joy-Con half that front_mac.m reads itself (joycon_split_mac.h, DM_JOYCON_SPLIT): GameController's haptics for the pair macOS joined play nothing on the
+// halves (macOS 27), so the half gets the game's HD rumble directly, as SDL's hidapi driver sends it: output report 0x10 (a 4-bit counter, then 4 bytes per side;
+// a half reads its own side, both carry the same) with the band frequencies and amplitudes the game asked for (nn::hid VibrationValue), only when they change.
+// The player is one full controller to the game, so its two motors are mixed onto the half: the stronger of the two in each band.
+typedef struct { IOHIDDeviceRef dev; uint8_t sent[4]; uint8_t counter; } jc_out;
+static jc_out jco[DM_PLAYERS];
+static void jc_band(float freq, float amp, int high, uint8_t *code_f, uint8_t *code_a) {
+    int f = (int)lrintf(log2f(fmaxf(freq, 1.f) / 10.f) * 32.f);   // 0x60..0xDF for the high band, 0x40..0xBF for the low one
+    int lo = high ? 0x60 : 0x40; f = f < lo ? lo : f > lo + 0x7F ? lo + 0x7F : f; *code_f = (uint8_t)(f - lo);
+    int a = 0;
+    if (amp > 0.23f) a = (int)lrintf(log2f(amp * 8.7f) * 32.f); else if (amp > 0.12f) a = (int)lrintf(log2f(amp * 17.f) * 16.f); else if (amp > 0.01f) a = 1;
+    *code_a = (uint8_t)(a < 0 ? 0 : a > 100 ? 100 : a);
+}
+static void jc_encode(dm_vibration v, uint8_t out[4]) {
+    uint8_t hf, ha, lf, la; jc_band(v.frequency_high, v.amplitude_high, 1, &hf, &ha); jc_band(v.frequency_low, v.amplitude_low, 0, &lf, &la);
+    if (!ha && !la) { out[0] = 0x00; out[1] = 0x01; out[2] = 0x40; out[3] = 0x40; return; }   // neutral: 320 / 160 Hz at zero
+    int hfw = hf * 4;   // the high band's 9-bit frequency word
+    out[0] = (uint8_t)(hfw & 0xFF); out[1] = (uint8_t)(ha * 2 + ((hfw >> 8) & 1));
+    out[2] = lf; out[3] = (uint8_t)(la / 2 + 0x40);   // the low band's 7-bit frequency and its amplitude word
+}
+static void jc_send(int p, const uint8_t d[4]) {
+    jc_out *o = &jco[p]; uint8_t r[10] = {0x10, (uint8_t)(o->counter++ & 0x0F), d[0], d[1], d[2], d[3], d[0], d[1], d[2], d[3]};
+    IOReturn e = IOHIDDeviceSetReport(o->dev, kIOHIDReportTypeOutput, 0x10, r, sizeof r);
+    if (e != kIOReturnSuccess) { if (++errors <= 8 || errors % 64 == 0) fprintf(stderr, "[RED] haptics: Joy-Con rumble report: IOReturn 0x%x\n", e); return; }
+    memcpy(o->sent, d, 4);
+}
+static void jc_apply(dm_haptic_state s) {
+    jc_out *o = &jco[s.player]; if (!o->dev) return;
+    const dm_vibration *l = &s.motor[0], *r = &s.motor[1]; dm_vibration v;
+    const dm_vibration *lo = l->amplitude_low >= r->amplitude_low ? l : r, *hi = l->amplitude_high >= r->amplitude_high ? l : r;
+    v.amplitude_low = controller_level(lo->amplitude_low * gain); v.frequency_low = lo->frequency_low;
+    v.amplitude_high = controller_level(hi->amplitude_high * gain); v.frequency_high = hi->frequency_high;
+    uint8_t d[4]; jc_encode(v, d);
+    if (memcmp(d, o->sent, 4)) jc_send(s.player, d);
+}
+static void jc_release(int p) {
+    jc_out *o = &jco[p];
+    if (o->dev) { static const uint8_t neutral[4] = {0x00, 0x01, 0x40, 0x40}; if (memcmp(o->sent, neutral, 4)) jc_send(p, neutral); CFRelease(o->dev); }
+    *o = (jc_out){0};
+}
+@interface DmJcChannel : DmRumbleChannel   // the half's route takes both motors' values at once (jc_apply)
+@end
+@implementation DmJcChannel
+- (void)apply:(dm_haptic_level)level { (void)level; }
+- (void)stop { static const uint8_t neutral[4] = {0x00, 0x01, 0x40, 0x40}; if (jco[self.player].dev && memcmp(jco[self.player].sent, neutral, 4)) jc_send(self.player, neutral); }
+@end
 // Only a controller GameController calls a DualShock 4, and only while a Sony DualShock 4 HID device no other player drives is there
 static BOOL ds4_route(int p, GCController *controller) {
     if (![controller.productCategory isEqualToString:GCProductCategoryDualShock4]) return NO;
@@ -306,6 +358,7 @@ static void apply(dm_haptic_state s) {
         NSArray<DmRumbleChannel *> *out = channels[s.player];
 #if !TARGET_OS_IPHONE
         if ([out.firstObject isKindOfClass:DmDs4Channel.class]) { ds4_apply(s); return; }
+        if ([out.firstObject isKindOfClass:DmJcChannel.class]) { jc_apply(s); return; }
 #endif
         for (NSUInteger i = 0; i < out.count; i++) {
             if (s.epoch != dm_haptics_epoch(s.player)) break;   // a failed channel may replace this route
@@ -323,11 +376,20 @@ static void default_controller(int p, GCDeviceHaptics *h, NSTimeInterval retryAf
     add_engine(p, -1, @"controller default", ^CHHapticEngine *(NSError **e) { (void)e; return [h createEngineWithLocality:GCHapticsLocalityDefault]; });
     channels[p].lastObject.retryAfter = retryAfter;
 }
-static void configure(int p, GCController *controller) {
+static void configure(int p, GCController *controller, NSString *only) {
     for (DmRumbleChannel *c in channels[p]) [c stop];
     channels[p] = [NSMutableArray new];
 #if !TARGET_OS_IPHONE
-    ds4_release(p);
+    ds4_release(p); jc_release(p);
+#endif
+    if (controller && only) {   // one half of a pair macOS joined: both of the player's motors on that half's actuator
+        GCDeviceHaptics *h = controller.haptics;
+        if ([h.supportedLocalities containsObject:only]) add_engine(p, -1, [@"controller " stringByAppendingString:only], ^CHHapticEngine *(NSError **e) { (void)e; return [h createEngineWithLocality:only]; });
+        fprintf(stderr, "haptics: player %d controller %s, locality %s, %lu channels\n", p + 1, controller.vendorName.UTF8String ?: "unknown", only.UTF8String, (unsigned long)channels[p].count);
+        dm_haptics_route(p, channels[p].count != 0);
+        return;
+    }
+#if !TARGET_OS_IPHONE
     if (controller && ds4_route(p, controller)) { dm_haptics_route(p, 1); return; }   // the report first, as SDL drives it
 #endif
     if (controller) {
@@ -371,16 +433,38 @@ static void configure(int p, GCController *controller) {
 #endif
     dm_haptics_route(p, channels[p].count != 0);
 }
-void dm_haptics_apple_controller(int p, GCController *controller) {
+void dm_haptics_apple_controller_at(int p, GCController *controller, NSString *locality) {
     if (!queue || p < 0 || p >= DM_PLAYERS) return;
+    if (!controller) locality = nil;
     pthread_mutex_lock(&routeLock);
-    if (controllers[p] != controller) {
-        controllers[p] = controller;
+    if (controllers[p] != controller || !(localities_of[p] == locality || [localities_of[p] isEqualToString:locality])) {
+        controllers[p] = controller; localities_of[p] = [locality copy];
         dm_haptics_route(p, 0);   // invalidate queued work before changing hardware
-        dispatch_sync(queue, ^{ configure(p, controller); });
+        dispatch_sync(queue, ^{ configure(p, controller, locality); });
     }
     pthread_mutex_unlock(&routeLock);
 }
+void dm_haptics_apple_controller(int p, GCController *controller) { dm_haptics_apple_controller_at(p, controller, nil); }
+#if !TARGET_OS_IPHONE
+void dm_haptics_apple_joycon(int p, IOHIDDeviceRef dev) {
+    if (!queue || p < 0 || p >= DM_PLAYERS) return;
+    pthread_mutex_lock(&routeLock);
+    if (jco[p].dev != dev || controllers[p]) {
+        controllers[p] = nil; localities_of[p] = nil;
+        dm_haptics_route(p, 0);
+        dispatch_sync(queue, ^{
+            configure(p, nil, nil);   // stops the old route (and releases a half's device)
+            if (dev) {
+                jco[p].dev = (IOHIDDeviceRef)CFRetain(dev); memset(jco[p].sent, 0xFF, 4);
+                DmJcChannel *c = [DmJcChannel new]; c.player = p; c.motor = -1; c.target = @"Joy-Con rumble report"; [channels[p] addObject:c];
+                fprintf(stderr, "haptics: player %d Joy-Con half, rumble through its own report (0x10)\n", p + 1);
+                dm_haptics_route(p, 1);
+            }
+        });
+    }
+    pthread_mutex_unlock(&routeLock);
+}
+#endif
 static void suspend(unsigned reason, BOOL on) {
     dm_haptics_suspend(reason, on);
     void (^stop)(void) = ^{
@@ -400,12 +484,14 @@ void dm_haptics_apple_init(void) {
         if (e) { float v = strtof(e, NULL); if (isfinite(v)) gain = fmaxf(0, fminf(3, v)); }
         e = getenv("DM_RUMBLE_MIN");
         if (e) { float v = strtof(e, NULL); if (isfinite(v)) rumble_min = fmaxf(0, fminf(0.9f, v)); }
+        e = getenv("DM_RUMBLE_FLOOR");
+        if (e) { float v = strtof(e, NULL); if (isfinite(v)) rumble_floor = fmaxf(0, fminf(0.6f, v)); }
         e = getenv("DM_RUMBLE");
         dm_haptics_init(apply, !e || atoi(e) != 0);
 #if TARGET_OS_IPHONE
         phoneSupported = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
 #endif
-        dispatch_sync(queue, ^{ configure(0, nil); });
+        dispatch_sync(queue, ^{ configure(0, nil, nil); });
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
 #if TARGET_OS_IPHONE
         [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); }];
