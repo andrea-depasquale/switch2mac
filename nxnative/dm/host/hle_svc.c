@@ -26,12 +26,19 @@ static uint8_t *g_alias; static size_t g_alias_cap;
 static _Atomic uint64_t *g_alias_bits;   // alias region page bitmap (alias_pages)
 static uint64_t *g_alias_exposed;   // one bit per host page ever opened; protected by g_map_lock
 static uint8_t *g_stack; static size_t g_stack_cap;
+static int g_map_limit = DM_GAME_MEM_MAP_LIMIT;
 // The address lies in the guest address block (every guest thread stack is here: the game's own heap or the stack region); the big-stack entry (hle_bigstack.c) uses it to decide whether to switch stacks
 int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < g_reserve; }
 
 static void *alias_windows_thread(void *arg);
 static void *regions_thread(void *arg);
 static void mem_init_once(void) {
+    // Test the profile's mem_map_limit policy without regenerating the profile.
+    const char *limit = getenv("DM_MEM_MAP_LIMIT");
+    if (limit) {
+        g_map_limit = atoi(limit) != 0;
+        LOG("[mem] DM_MEM_MAP_LIMIT=%d (profile %d)", g_map_limit, DM_GAME_MEM_MAP_LIMIT);
+    }
     size_t pg = (size_t)getpagesize();
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
@@ -159,6 +166,23 @@ static void alias_query(uint64_t addr, uint64_t *base, uint64_t *size, int *mapp
 }
 // Initialize holes using the OLD commit bitmap. Fresh anonymous host pages stay
 // lazy; after any exposure, even an untouched 4 KiB sibling may hold stale bytes.
+// DM_ALIAS_REUSABLE: the host pages of [lo, hi) that still hold a mapped 4K page (the bitmap before this unmap is counted), as runs: the game's unmaps cover pages it never
+// mapped or unmapped already (PROT_NONE), and one such page makes the kernel refuse the whole call (EPERM, measured in Mario Kart World: every call refused). Counted for the log
+static _Atomic uint64_t g_reuse_ok, g_reuse_bytes, g_reuse_fail;
+static void alias_reusable(uintptr_t lo, uintptr_t hi) {
+    uintptr_t pg = (uintptr_t)getpagesize(), ratio = pg >> 12, run = 0;
+    for (uintptr_t h = lo; ; h += pg) {
+        int live = 0;
+        if (h < hi) { uint64_t p0 = (h - (uintptr_t)g_alias) >> 12; for (uintptr_t k = 0; k < ratio; k++) { uint64_t p = p0 + k; if (atomic_load(&g_alias_bits[p >> 6]) >> (p & 63) & 1) { live = 1; break; } } }
+        if (live && !run) run = h;
+        if (!live && run) {
+            if (madvise((void *)run, h - run, MADV_FREE_REUSABLE)) { atomic_fetch_add(&g_reuse_fail, 1); static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) LOG("[RED] MADV_FREE_REUSABLE %p+%#zx errno=%d", (void *)run, (size_t)(h - run), errno); }
+            else { atomic_fetch_add(&g_reuse_ok, 1); uint64_t b = atomic_fetch_add(&g_reuse_bytes, h - run) + (h - run); if (b >> 30 != (b - (h - run)) >> 30) LOG("[mem] DM_ALIAS_REUSABLE: %.0f GB of unmapped pages given back so far (%llu calls, %llu refused)", b / 1073741824.0, (unsigned long long)atomic_load(&g_reuse_ok), (unsigned long long)atomic_load(&g_reuse_fail)); }
+            run = 0;
+        }
+        if (h >= hi) break;
+    }
+}
 static void alias_initialize(uint64_t off, size_t size) {
     size_t pg = (size_t)getpagesize(), ratio = pg >> 12;
     uint64_t end = (off + size) >> 12;
@@ -438,7 +462,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
         uint64_t charged = (uint64_t)DM_GAME_MEM_USED + big_bss_bytes() + atomic_load(&g_alias_mapped);
-        if (DM_GAME_MEM_MAP_LIMIT && (charged > APP_POOL || size > APP_POOL - charged)) {
+        if (g_map_limit && (charged > APP_POOL || size > APP_POOL - charged)) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
         int rc = 0;
@@ -582,7 +606,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // and maps new ones for later allocations, until a map fails: then it unmaps the cached block and retries (measured on the Mac: the refused 4 MB map at +0x43e2c000 was followed by
         // UnmapPhysicalMemory of the 3.15 GB block and the same map again). Without the limit the mapped total went past the pool in the first minute and the freed block stayed mapped.
         // Off by default: Ace Attorney Investigations Collection maps a little more than the 1 GB pool its profile reports
-        if (DM_GAME_MEM_MAP_LIMIT && num == 0x2C) {
+        if (g_map_limit && num == 0x2C) {
             int64_t room = (int64_t)APP_POOL - (int64_t)(g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes()) - atomic_load(&g_alias_mapped);
             if (need && need > room) {
                 pthread_mutex_unlock(&g_map_lock);
@@ -601,11 +625,16 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             if ((lo - mlo) / 4096 != (uint64_t)alias_unmapped(mlo - (uintptr_t)g_alias, lo - mlo)) mlo += pg;
             if ((mhi - hi) / 4096 != (uint64_t)alias_unmapped(hi - (uintptr_t)g_alias, mhi - hi)) mhi -= pg;
         }
+        // DM_ALIAS_REUSABLE (on by default; 0 = off): unmapped pages are given back with MADV_FREE_REUSABLE (out of the process's footprint at once) before they lose access, and taken
+        // back with MADV_FREE_REUSE when mapped again (alias_initialize zeroes them either way). Kept, MADV_FREE left every page the game ever mapped counted until the system
+        // was short of memory: Mario Kart World maps and unmaps here all session (about 3.5 GB live, mapped up to +7 GB), and its footprint rose about 0.15 GB a minute
+        static int reusable = -1; if (reusable < 0) { const char *e = getenv("DM_ALIAS_REUSABLE"); reusable = !(e && *e == '0'); }
         if (changed && mhi > mlo) {
+            if (!commit && reusable) alias_reusable(mlo, mhi);
             if (mprotect((void *)mlo, mhi - mlo, commit ? PROT_READ | PROT_WRITE : PROT_NONE))
                 die("SVC %#x mprotect %p+%#zx errno=%d", num, (void *)a, size, errno);
-            if (commit) dm_guest_write_prepare((void *)mlo, mhi - mlo);
-            else (void)madvise((void *)mlo, mhi - mlo, MADV_FREE);
+            if (commit) { if (reusable) (void)madvise((void *)mlo, mhi - mlo, MADV_FREE_REUSE); dm_guest_write_prepare((void *)mlo, mhi - mlo); }
+            else if (!reusable) (void)madvise((void *)mlo, mhi - mlo, MADV_FREE);
         }
         if (commit && changed) alias_initialize(off, size);
         if (g_flag.svc) LOG("%sPhysicalMemory %p+%#zx", commit ? "Map" : "Unmap", (void *)a, size);
@@ -647,7 +676,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         case I_UsedMem:  case I_UsedNonSys:  pthread_mutex_lock(&g_map_lock);
                                              v = g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes();   // profile mem_used, 64 MB unless the game needs more (see mem_used in dm/games/README.md)
                                              // with mem_map_limit, the pages mapped in the alias region count too, as on Horizon (the limit in MapPhysicalMemory is the pool less this)
-                                             if (DM_GAME_MEM_MAP_LIMIT) v += (uint64_t)atomic_load(&g_alias_mapped);
+                                             if (g_map_limit) v += (uint64_t)atomic_load(&g_alias_mapped);
                                              pthread_mutex_unlock(&g_map_lock); break;
         // the system resource the NPDM declares (profile sys_resource; 32 MB without the key). The SDK's IsVirtualAddressMemoryEnabled is "total != 0": Big Brain Academy's nninitStartup
         // asks StandardAllocator for 60 GB of virtual address memory when it is, and sets a heap only when it is not (its NPDM declares none)

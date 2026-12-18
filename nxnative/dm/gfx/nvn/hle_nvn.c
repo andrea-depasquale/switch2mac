@@ -2665,6 +2665,24 @@ int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n) {   // every pag
     for (uint64_t o = v ? (a - (uint64_t)(uintptr_t)v->base) & ~0xFFFull : 0, end = v ? a - (uint64_t)(uintptr_t)v->base + n : 0; ok && o < end; o += 0x1000) { const vpte *e = o < v->size ? vpt_get(v, o) : NULL; ok = e && e->phys; }
     pthread_mutex_unlock(&g_vp_mu); return ok;
 }
+void nvn_sparse_tiles_mapped(const void *pool, uint64_t a, uint32_t n, uint32_t tile, uint8_t *out) {   // out[i]: the first page of tile i at a + i * tile has memory behind it; one lock for all
+    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a);
+    for (uint32_t i = 0; i < n; i++) { uint64_t o = v ? a - (uint64_t)(uintptr_t)v->base + (uint64_t)i * tile : ~0ull; const vpte *e = v && o < v->size ? vpt_get(v, o & ~0xFFFull) : NULL; out[i] = e && e->phys; }
+    pthread_mutex_unlock(&g_vp_mu);
+}
+const void *nvn_sparse_tile_phys(const void *pool, uint64_t a, uint64_t n) {   // the physical memory behind the n bytes at a when all their pages are mapped to one contiguous run (NULL: not)
+    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); const uint8_t *p = NULL;
+    if (v) {
+        uint64_t o = (a - (uint64_t)(uintptr_t)v->base) & ~0xFFFull;
+        for (uint64_t k = 0; k < n; k += 0x1000) { const vpte *e = o + k < v->size ? vpt_get(v, o + k) : NULL; if (!e || !e->phys || (k && e->phys != p + k)) { p = NULL; break; } if (!k) p = e->phys; }
+    }
+    pthread_mutex_unlock(&g_vp_mu); return p;
+}
+const void *nvn_sparse_phys(const void *pool, uint64_t a) {   // the physical memory behind the page at a (NULL: unmapped)
+    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); const void *p = NULL;
+    if (v) { uint64_t o = (a - (uint64_t)(uintptr_t)v->base) & ~0xFFFull; const vpte *e = o < v->size ? vpt_get(v, o) : NULL; p = e ? e->phys : NULL; }
+    pthread_mutex_unlock(&g_vp_mu); return p;
+}
 uint64_t nvn_sparse_mapped_bytes(const void *pool, uint64_t a, uint64_t n) {   // how much of [a, a+n) has memory behind it, a leaf never mapped costing one look
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); uint64_t got = 0;
     if (v) for (uint64_t o = (a - (uint64_t)(uintptr_t)v->base) & ~0xFFFull, end = a - (uint64_t)(uintptr_t)v->base + n; o < end && o < v->size; o += 0x1000) {

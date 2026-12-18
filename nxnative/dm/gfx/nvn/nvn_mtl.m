@@ -98,6 +98,8 @@ static id<MTL4CommandAllocator> g_present_alloc4[3];
 static id<MTL4CommandBuffer> g_present_cb[3];
 static id<MTL4ArgumentTable> g_vt, g_ft, g_ct, g_up_ct, g_ot, g_mt;   // g_ot / g_mt: the object (task) and mesh stages of a Switch 2 mesh draw (nx2_mesh_encode)
 static int g_vbuf_cache = 1;   // DM_NVN_VBUF_CACHE=0 restores the uncached path for A/B measurements
+static int g_cbuf_cache;
+static uint64_t g_cbuf_hits, g_cbuf_misses;   // submit thread only
 static uint64_t g_vt_addr[31]; static uint32_t g_vt_valid;
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
 static id<MTL4ArgumentTable> g_present_args;
@@ -244,6 +246,8 @@ static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
 static char g_image_heap_owner_key;
 // DM_RES_CHECK=1 (diagnostic): if textures / buffers the shader accesses through the argument block are not in the residency set, print the first 40 (textures are attributed to the actual allocation via parent texture / underlying buffer)
 static int g_res_check_on;
+static int g_pkg_wall, g_sparse_drain, g_sparse_rt, g_sdx_cache;
+static unsigned g_sparse_chunk_mb;
 static void res_check(id r, const char *what, int reg) {
     static int nbad;
     if (!g_res_check_on || !r || nbad >= 40) return;
@@ -389,11 +393,21 @@ static void udc_selftest(void) {
 void mtl_init(void) {
     if (g_dev) return;
     const char *vbc = getenv("DM_NVN_VBUF_CACHE"); g_vbuf_cache = !(vbc && !strcmp(vbc, "0"));
+    const char *cbc = getenv("DM_NVN_CBUF_CACHE"); g_cbuf_cache = cbc && atoi(cbc);
     const char *link = getenv("DM_PRESENT_LINK");
     g_dm_present_link = link ? atoi(link) : 1; if (g_dm_present_link < 0 || g_dm_present_link > 2) g_dm_present_link = 1;   // Default 1 (real-device same-process alternation: when load exceeds one display-link period, long frames 15% → 0 and frame intervals even out; no difference from 0 at a steady 60); DM_PRESENT_LINK=0 turns it off   // 1 = present on every tick of a 60 Hz display link; 2 = 120 Hz display link, the game presents a frame every other display-link tick (when behind, it can present on the next 8.33 ms display-link tick)
     const char *latency = getenv("DM_PRESENT_LATENCY");
     if (latency && atoi(latency) > 0) g_present_latency = atoi(latency);
     g_res_check_on = getenv("DM_RES_CHECK") != NULL;
+    const char *wall = getenv("DM_NVN_PKG_WALL"), *drain = getenv("DM_SPARSE_DRAIN"), *chunk = getenv("DM_SPARSE_CHUNK_MB");
+    const char *cache = getenv("DM_NVN_SDX_CACHE");
+    g_sdx_cache = cache && atoi(cache);
+    if (g_sdx_cache) MLOG("caching per-program texture slots for submission indexing (DM_NVN_SDX_CACHE=0 off)");
+    g_pkg_wall = wall && atoi(wall);
+    g_sparse_drain = drain && atoi(drain);
+    const char *rt = getenv("DM_SPARSE_RT");
+    g_sparse_rt = rt && atoi(rt);
+    if (chunk && atoi(chunk) > 0 && atoi(chunk) <= 64) g_sparse_chunk_mb = (unsigned)atoi(chunk);
     g_dev = MTLCreateSystemDefaultDevice();
     if (!g_dev) MDIE("no Metal device");
     if (!g_dev.hasUnifiedMemory) MDIE("needs a unified-memory device (zero-copy memory pools)");
@@ -792,10 +806,25 @@ static uint64_t g_sub_serial;   // Submission index (used by the parallel precom
 void mtl_prepare(void) {
     if (!g_warm_started && prepare_on()) { mtl_init(); shmap_load(); }
 }
+static void sparse_store_sync(void);
+static void sparse_layers_retire(NSMutableDictionary *all);
+static NSMutableDictionary *g_sparse_layers;
+static void pkg_evict(void);
 void mtl_sub_begin(void) {
     mtl_init(); g_sub_serial++; g_seg = 0; seg_clk_put(g_sclk); g_sclk = NULL; g_rc_npend = 0; g_rc_skip = 0;
+    if (g_cbuf_cache && !(g_sub_serial % 3000))
+        MLOG("uniform buffer address cache: %llu hits / %llu misses (DM_NVN_CBUF_CACHE=0 off)",
+             (unsigned long long)g_cbuf_hits, (unsigned long long)g_cbuf_misses);
     defer_drain();
     defer_reset();
+    pkg_evict();   // DM_NVN_PKG_EVICT
+    // A finalized sparse texture may never be uploaded again. Drain on the
+    // submit thread even if it was the last texture of its kind. Weak loads
+    // below must not autorelease into the guest thread's undrained pool.
+    if (g_sparse_drain) { @autoreleasepool {
+        if (g_sparse_layers) sparse_layers_retire(g_sparse_layers);
+        sparse_store_sync();
+    } } else sparse_store_sync();
     mtl_prepare();   // done by then in the submit entry; the replay tool (nvn_replay) reaches it here
     warm_claim();
     if (g_cb) MDIE("submit re-entered");
@@ -1630,7 +1659,24 @@ static void gpu_capture_frame(uint64_t f) {
         else MLOG("[RED] DM_GPU_CAPTURE: the capture did not start: %s", err.localizedDescription.UTF8String);
     } else if (g_cap_on && f >= (uint64_t)g_cap_f0 + (uint64_t)g_cap_n) { [m stopCapture]; g_cap_on = 0; g_cap_f0 = -1; gpu_thr = 0; MLOG("DM_GPU_CAPTURE: capture stopped at frame %llu (the trace is written in the background)", (unsigned long long)f); }
 }
-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); }
+// Keep texture ages in 60 Hz ticks. Sample the clock once per frame, never
+// per draw. With frame-based aging a 60 s cache lasts four minutes at 15 fps.
+static _Atomic uint64_t g_pkg_tick;
+static inline uint64_t pkg_tick(void) { return atomic_load_explicit(&g_pkg_tick, memory_order_relaxed); }
+void mtl_set_frame(uint64_t f) {
+    uint64_t tick = f;
+    if (g_pkg_wall) {
+        static uint64_t start;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (!start) start = now;
+        tick = (now - start) * 60 / 1000000000;
+    }
+    atomic_store_explicit(&g_pkg_tick, tick, memory_order_relaxed);
+    atomic_store(&g_cur_frame, f);
+    if (g_ub_n) ub_frame(f);
+    if (ab_len()) ab_frame(f);
+    gpu_capture_frame(f);
+}
 // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
 // Old-queue command buffers go through gpu_tag_f; the Metal 4 main submission backfills in the feedback of mtl_sub_commit (when switching to Metal 4 all the call sites were lost and the GPU column of the timing line became empty)
 static void gpu_tag_begin(uint64_t f) {
@@ -1979,7 +2025,7 @@ static void tex_put(uint64_t k, id o) {   // serials from 2^62 up are external t
 // Host record of a packaged texture: the current MTLTexture, the upload stamp, and the global write generation at the last check
 // spare: the texture the last re-upload replaced, kept resident and written by the next re-upload once the GPU has passed spare_fence (a texture the CPU rewrites every frame, a movie frame,
 // alternates between two textures instead of allocating one per frame: Link's Awakening's title movie made and freed an 8 MB texture a frame)
-@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; uint64_t stamp, seen, hash, spare_fence, vgen, vseen, sfence; const void *span; int sparse, vbase; uint8_t *edge[2]; uint32_t edge_n[2]; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
+@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; uint64_t used, stamp, seen, hash, spare_fence, vgen, vseen, sfence; const void *span; int sparse, vbase; uint8_t *edge[2]; uint32_t edge_n[2]; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
 // sfence: the submission (g_fence + 1) in which a sparse texture was last found clean (see tex_mtl_)
 // sparse: in a sparse virtual pool, read through its page table (hle_nvn.c nvn_sparse_*), vgen the page table's generation at the upload and vseen at the last look; view: what it is bound as (sparse_view)
 // edge: the uploaded bytes of the storage's first and last host pages where other data shares them (pkg_edges_take)
@@ -1990,6 +2036,8 @@ static uint64_t g_pkg_uploads, g_pkg_reuploads, g_pkg_miss, g_pkg_edge_skips;
 static uint64_t g_pfv_upgrades;
 // DM_NVN_DIRTYCHECK=1 (diagnostic, compared against ground truth): fully hash the pool content on every use; changed but not detected by dirty-page tracking = a missed detection
 static int dirtycheck(void) { static int v = -1; if (v < 0) v = getenv("DM_NVN_DIRTYCHECK") != NULL; return v; }
+// the hashed span ends at the pool's end: a texture's computed size can run past it into unmapped memory (DM_NVN_DIRTYCHECK crashed at a page boundary in Mario Kart World)
+static uint64_t pool_span(const tex_t *t) { uint64_t n = t->L.size; if (t->pool && t->pool->mem && t->mem >= t->pool->mem) { uint64_t room = t->pool->size - (uint64_t)(t->mem - t->pool->mem); if (n > room) n = room; } return n; }
 static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < n; i++) h = (h ^ m[i]) * 1099511628211ull; return h; }
 // Writes beside a texture. The tracker marks whole host pages (16 KB) dirty, and guest memory pools are only 4 KB aligned: the first and last pages of a texture's storage are shared with
 // whatever lies beside it. Pokémon Sword keeps each texture of its GFPAK models in a pool of its own, with the pool's object 4 KB before the storage, in the same host page, and writes there
@@ -2065,7 +2113,7 @@ static void pkg_absorb_take(NvPkg *pk, const tex_t *t) {
     int ok = tex == pk->tex && pk->span && !pk->sparse && !(ie > ia && nvn_dirty_since_span(pk->span, (const void *)ia, ie - ia, e.stamp));
     for (int k = 0; k < 2 && ok; k++) ok = e.edge_n[k] == (r[k][1] > r[k][0] ? r[k][1] - r[k][0] : 0) && (!e.edge_n[k] || !memcmp(e.edge[k], (const void *)r[k][0], e.edge_n[k]));
     if (ok) {
-        pk->stamp = pk->seen = e.stamp; if (dirtycheck()) pk->hash = full_hash(t->mem, t->L.size);
+        pk->stamp = pk->seen = e.stamp; if (dirtycheck()) pk->hash = full_hash(t->mem, pool_span(t));
         for (int k = 0; k < 2; k++) { free(pk->edge[k]); pk->edge[k] = e.edge[k]; pk->edge_n[k] = e.edge_n[k]; e.edge[k] = NULL; }   // the bytes as written: a neighbour's write in an edge page is judged by them (pkg_edges_clean)
     }
     free(e.edge[0]); free(e.edge[1]);
@@ -2480,41 +2528,138 @@ static void rb_swap_rows(uint8_t *p, size_t wb, size_t rows, size_t nz, size_t r
 // out of memory. On the console only the mapped tiles have memory, and an unmapped one reads zero; so here (Eglantine's SparseLayers and IsUnwrittenSparse, on Metal, but by tile: every layer of those arrays has some
 // page mapped, its mip tail, so backing by layer ran out too): a placement sparse texture, whose unmapped tiles read zero, gets a tile from a sparse heap for each mapped 64 KB tile of the tiled levels, and only those
 // are uploaded, and uploaded again when they change. An NVN tile and a Metal tile of 64 KB have the same shape in texels. The rest of a layer (the levels NVN or Metal keep in a tail) goes in one piece. One texture
-// takes at most DM_SPARSE_CAP_MB, tiles past it stay zero, reported. Open: an entry is never freed when its texture is finalized, and tiles that go unmapped keep their memory
+// takes at most DM_SPARSE_CAP_MB, tiles past it stay zero, reported. A tile of the tiled levels the game unmaps is unmapped here too and its heap slot is reused for the next
+// mapped tile (DM_SPARSE_UNMAP, below); the levels in a layer's tail keep theirs. A finalized texture's entry goes (DM_SPARSE_FREE, below)
 enum { SPARSE_LAYERS_MIN = 32u << 20, SPARSE_LAYERS_MAX = 2048, SPARSE_TILE = 64 * 1024, SPARSE_CHUNK = 1024, SPARSE_OPS = 512 };
 static uint64_t sparse_layers_cap(void) { static uint64_t c; if (!c) { const char *e = getenv("DM_SPARSE_CAP_MB"); c = (uint64_t)(e ? atoll(e) : 2048) << 20; } return c; }
-@interface NvSparseLayers : NSObject { @public id<MTLTexture> tex; id<MTLHeap> heap; uint64_t gen, stamp, used; uint32_t heap_next; uint8_t *bound, tail[SPARSE_LAYERS_MAX]; uint32_t off[17], per_layer; } @end
+@interface NvSparseLayers : NSObject { @public id<MTLTexture> tex; id<MTLHeap> heap; NSMutableArray<id<MTLHeap>> *heaps; uint64_t gen, stamp, used, released; uint32_t heap_next, *freed, nfreed, freed_cap; NSMutableSet *phys_all; uint32_t *bound, tail[SPARSE_LAYERS_MAX]; uint32_t off[17], per_layer; NSMutableDictionary<NSNumber *, NSNumber *> *share; uint32_t *ref, ref_cap; uint64_t *skey, shared; } @end
 @implementation NvSparseLayers @end
-uint64_t nvn_sparse_mapped_bytes(const void *pool, uint64_t a, uint64_t n);
-static MTL4UpdateSparseTextureMappingOperation g_sl_ops[SPARSE_OPS]; static NSUInteger g_sl_nops;
-static void sl_flush(NvSparseLayers *e) { if (g_sl_nops) { [g_q4 updateTextureMappings:e->tex heap:e->heap operations:g_sl_ops count:g_sl_nops]; g_sl_nops = 0; } }
+// DM_SPARSE_UNMAP (on by default; 0 = off): bound[] holds each tiled tile's heap slot (heap number << 10 | tile in the heap, plus 1; 0 = unbound). A tile whose pages the game
+// unmapped is unmapped from the Metal texture (it reads zero again, as an unmapped NVN tile does) and its slot goes on the texture's free list, taken before new heap memory.
+// Kept, every tile ever mapped kept its memory: Mario Kart World streams its six 68-layer 8192x8192 arrays through a small physical pool, each array grew to its cap
+// (DM_SPARSE_CAP_MB, 2 GB) course after course, about 10 GB in all, and the GPU's frame time went from 15 to 55 ms in a 32-minute session
+// DM_SPARSE_SHARE (on by default; 0 = off): tiles the game maps onto the same physical memory share one Metal tile (the heap slot is found by the physical address and the
+// level's block height, refcounted in ref[], keyed in skey[]), as they share memory on the console. Kept, each mapping had memory of its own: Mario Kart World streams its
+// 68-layer arrays through a fixed pool, remapping the same physical tiles to new places without unmapping the old ones (one array: 14,936 tiles backed on 8,148 physical tiles
+// after 15 minutes, the physical count no longer growing), so its arrays grew without end up to their cap
+static int sparse_share_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_SPARSE_SHARE"); v = !(e && *e == '0'); } return v; }
+static int sparse_unmap_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_SPARSE_UNMAP"); v = !(e && *e == '0'); } return v; }
+// DM_SPARSE_FREE (on by default; 0 = off): the entry of a texture the game finalized leaves the table, and its tile heaps leave the residency set and memory once its Metal
+// texture is gone, that is after the packaged texture holding it was released (deferred past the GPU's use, NvPkg dealloc) and no finalized serial resolves to it any more.
+// Kept, every texture's tiles stayed for good: Mario Kart World makes new 8192x8192x68 sparse textures as courses load, up to DM_SPARSE_CAP_MB of tiles each, and in a
+// 32-minute session GPU memory grew from 14 to 24 GB while the GPU's frame time went from 15 to 55 ms
+static _Atomic uint64_t g_sparse_heap_bytes;   // all sparse tile heaps made (the memory readout; heaps of retired textures subtracted when released)
+@interface NvSparseRetired : NSObject { @public __weak id<MTLTexture> tex; NSArray<id<MTLHeap>> *heaps; uint64_t serial, used; } @end
+@implementation NvSparseRetired @end
+static int sparse_free_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_SPARSE_FREE"); v = !(e && *e == '0'); } return v; }
+static pthread_mutex_t g_sl_dead_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t *g_sl_dead; static size_t g_sl_dead_n, g_sl_dead_cap;
+static void sparse_layers_finalized(uint64_t serial) {   // any thread (TextureFinalize); sparse_layers_upload's thread retires the entry
+    if (!sparse_free_on()) return;
+    pthread_mutex_lock(&g_sl_dead_mu);
+    if (g_sl_dead_n == g_sl_dead_cap) { g_sl_dead_cap = g_sl_dead_cap ? g_sl_dead_cap * 2 : 256; g_sl_dead = realloc(g_sl_dead, g_sl_dead_cap * sizeof *g_sl_dead); }
+    g_sl_dead[g_sl_dead_n++] = serial;
+    pthread_mutex_unlock(&g_sl_dead_mu);
+}
+static void sparse_layers_retire(NSMutableDictionary *all) {
+    static NSMutableArray<NvSparseRetired *> *retired; if (!retired) retired = [NSMutableArray new];
+    pthread_mutex_lock(&g_sl_dead_mu); size_t n = g_sl_dead_n; uint64_t *dead = n ? malloc(n * sizeof *dead) : NULL; if (n) memcpy(dead, g_sl_dead, n * sizeof *dead); g_sl_dead_n = 0; pthread_mutex_unlock(&g_sl_dead_mu);
+    for (size_t i = 0; i < n; i++) {
+        NvSparseLayers *e = all[@(dead[i])]; if (!e) continue;
+        NvSparseRetired *r = [NvSparseRetired new]; r->tex = e->tex; r->heaps = e->heaps ?: @[]; r->serial = dead[i]; r->used = e->used;
+        free(e->bound); e->bound = NULL; free(e->freed); e->freed = NULL; free(e->ref); e->ref = NULL; free(e->skey); e->skey = NULL; e->ref_cap = 0; e->share = nil; e->tex = nil; e->heap = nil; e->heaps = nil;
+        [all removeObjectForKey:@(dead[i])]; [retired addObject:r];
+    }
+    free(dead);
+    for (NSInteger i = (NSInteger)retired.count - 1; i >= 0; i--) {
+        NvSparseRetired *r = retired[(NSUInteger)i]; if (r->tex) continue;
+        for (id<MTLHeap> h in r->heaps) { res_remove(h); g_sparse_heap_bytes -= h.size; }
+        static int nl; if (nl++ < 40) MLOG("sparse texture ser=%llu finalized and released: %llu MB of tiles freed (DM_SPARSE_FREE=0: kept)", (unsigned long long)r->serial, (unsigned long long)(r->used >> 20));
+        [retired removeObjectAtIndex:(NSUInteger)i];
+    }
+}
+uint64_t nvn_sparse_mapped_bytes(const void *pool, uint64_t a, uint64_t n); const void *nvn_sparse_phys(const void *pool, uint64_t a); const void *nvn_sparse_tile_phys(const void *pool, uint64_t a, uint64_t n);
+void nvn_sparse_tiles_mapped(const void *pool, uint64_t a, uint32_t n, uint32_t tile, uint8_t *out);
+static MTL4UpdateSparseTextureMappingOperation g_sl_ops[SPARSE_OPS]; static NSUInteger g_sl_nops; static __unsafe_unretained id<MTLHeap> g_sl_heap;   // the heap of the batched operations
+static _Atomic uint64_t g_sl_calls, g_sl_opn;   // sparse mapping updates sent to the GPU queue, and their operations (the memory readout)
+static void sl_flush(NvSparseLayers *e) { if (g_sl_nops) { [g_q4 updateTextureMappings:e->tex heap:g_sl_heap operations:g_sl_ops count:g_sl_nops]; g_sl_calls++; g_sl_opn += g_sl_nops; g_sl_nops = 0; } }
 // n consecutive tiles from the current heap (a new one when it has no room): their first index, or -1 at the texture's cap
 static int64_t sl_take(NvSparseLayers *e, uint32_t n) {
     if (e->used + (uint64_t)n * SPARSE_TILE > sparse_layers_cap()) return -1;
-    if (!e->heap || e->heap_next + n > SPARSE_CHUNK) {
+    if (!e->heap || e->heap_next + n > (uint32_t)MIN(e->heap.size / SPARSE_TILE, (NSUInteger)SPARSE_CHUNK)) {   // at most SPARSE_CHUNK: a tile's slot holds its index in the heap in 10 bits
         sl_flush(e);
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.hazardTrackingMode = MTLHazardTrackingModeUntracked; hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
-        hd.size = (NSUInteger)MAX(n, (uint32_t)SPARSE_CHUNK) * SPARSE_TILE;
+        // DM_SPARSE_GROW (on by default; 0 = off): a texture's heaps start at 16 tiles (1 MB) and double with its use up to SPARSE_CHUNK. Kept, every texture took a 64 MB heap
+        // at once: Mario Kart World's sparse textures held 2.8 GB of heaps for about 1.7 GB of tiles (its ten storage textures 64 MB each for a few MB)
+        static int grow = -1; if (grow < 0) { const char *g = getenv("DM_SPARSE_GROW"); grow = !(g && *g == '0'); }
+        uint32_t want = grow ? (uint32_t)MIN((uint64_t)SPARSE_CHUNK, MAX((uint64_t)16, e->used / SPARSE_TILE)) : (uint32_t)SPARSE_CHUNK;
+        // Limit the growth increment only. Preserve the 10-bit slot layout,
+        // per-texture cap and contiguous mip tails even with small chunks.
+        if (grow && g_sparse_chunk_mb) want = MIN(want, g_sparse_chunk_mb * (1048576u / SPARSE_TILE));
+        hd.size = (NSUInteger)MAX(n, want) * SPARSE_TILE;
         id<MTLHeap> h = [g_dev newHeapWithDescriptor:hd]; if (!h) { RED_ONCE(905, "no sparse heap of %u tiles", n); return -1; }
-        res_add(h); e->heap = h; e->heap_next = 0;
+        res_add(h); e->heap = h; e->heap_next = 0; if (!e->heaps) e->heaps = [NSMutableArray new]; [e->heaps addObject:h]; g_sparse_heap_bytes += h.size;
     }
     e->used += (uint64_t)n * SPARSE_TILE; int64_t at = e->heap_next; e->heap_next += n; return at;
 }
-static void sl_map(NvSparseLayers *e, MTLRegion r, NSUInteger level, NSUInteger slice, NSUInteger at) {
-    if (g_sl_nops == SPARSE_OPS) sl_flush(e);
-    g_sl_ops[g_sl_nops++] = (MTL4UpdateSparseTextureMappingOperation){MTLSparseTextureMappingModeMap, r, level, slice, at};
+static void sl_op(NvSparseLayers *e, id<MTLHeap> heap, MTLSparseTextureMappingMode mode, MTLRegion r, NSUInteger level, NSUInteger slice, NSUInteger at) {
+    if (g_sl_nops == SPARSE_OPS || (g_sl_nops && g_sl_heap != heap)) sl_flush(e);
+    g_sl_heap = heap; g_sl_ops[g_sl_nops++] = (MTL4UpdateSparseTextureMappingOperation){mode, r, level, slice, at};
+}
+static void sl_map(NvSparseLayers *e, MTLRegion r, NSUInteger level, NSUInteger slice, NSUInteger at) { sl_op(e, e->heap, MTLSparseTextureMappingModeMap, r, level, slice, at); }
+// One tile of the tiled levels: its slot (bound[] form) from the free list, else new heap memory; 0 at the texture's cap
+static uint32_t sl_take_tile(NvSparseLayers *e) {
+    if (e->nfreed) return e->freed[--e->nfreed];
+    int64_t at = sl_take(e, 1); if (at < 0) return 0;
+    return ((uint32_t)(e->heaps.count - 1) << 10 | (uint32_t)at) + 1;
+}
+static void sl_map_tile(NvSparseLayers *e, uint32_t slot, MTLRegion r, NSUInteger level, NSUInteger slice) {
+    sl_op(e, e->heaps[(slot - 1) >> 10], MTLSparseTextureMappingModeMap, r, level, slice, (slot - 1) & (SPARSE_CHUNK - 1));
+}
+static void sl_ref_room(NvSparseLayers *e, uint32_t i) {   // ref[] and skey[] reach slot index i
+    if (i < e->ref_cap) return;
+    uint32_t c = MAX(e->ref_cap * 2, (i | (SPARSE_CHUNK - 1)) + 1);
+    e->ref = realloc(e->ref, c * sizeof *e->ref); e->skey = realloc(e->skey, c * sizeof *e->skey);
+    memset(e->ref + e->ref_cap, 0, (c - e->ref_cap) * sizeof *e->ref); memset(e->skey + e->ref_cap, 0, (c - e->ref_cap) * sizeof *e->skey); e->ref_cap = c;
+}
+static void sl_drop_slot(NvSparseLayers *e, uint32_t slot) {   // one tile no longer uses the slot: on the free list once no tile does
+    uint32_t i = slot - 1;
+    if (e->ref && i < e->ref_cap && e->ref[i] > 1) { e->ref[i]--; return; }
+    if (e->ref && i < e->ref_cap) { if (e->skey[i] && [e->share[@(e->skey[i])] unsignedIntValue] == slot) [e->share removeObjectForKey:@(e->skey[i])]; e->ref[i] = 0; e->skey[i] = 0; }
+    if (e->nfreed == e->freed_cap) { e->freed_cap = e->freed_cap ? 2 * e->freed_cap : 1024; e->freed = realloc(e->freed, e->freed_cap * sizeof *e->freed); }
+    e->freed[e->nfreed++] = slot; e->released++;
+}
+static void sl_release_tile(NvSparseLayers *e, uint32_t *bd, MTLRegion r, NSUInteger level, NSUInteger slice) {   // the game unmapped it: unmapped here, its slot reused
+    sl_op(e, e->heaps[(*bd - 1) >> 10], MTLSparseTextureMappingModeUnmap, r, level, slice, 0);
+    sl_drop_slot(e, *bd); *bd = 0;
 }
 static id<MTLTexture> sparse_layers_upload(const tex_t *t, MTLTextureDescriptor *d, uint64_t *stamp) {
-    static NSMutableDictionary *all; if (!all) all = [NSMutableDictionary new];
+    if (!g_sparse_layers) g_sparse_layers = [NSMutableDictionary new];
+    NSMutableDictionary *all = g_sparse_layers;
+    sparse_layers_retire(all);
     unsigned layers = t->d.target == 4 ? t->d.depth : 1;
     if (!g_q4 || (t->d.target != 1 && t->d.target != 4) || rb_packed_shift(t->d.format) || layers > SPARSE_LAYERS_MAX) return nil;
     uint32_t tw, th, td; int nvn_tiled = nvn_tex_sparse_tiles(&t->d, &tw, &th, &td);
     MTLSize ts = [g_dev sparseTileSizeWithTextureType:d.textureType pixelFormat:d.pixelFormat sampleCount:1 sparsePageSize:MTLSparsePageSize64];
     if (nvn_tiled > 0 && (ts.width != tw || ts.height != th)) { RED_ONCE(906, "sparse texture format %#x: NVN's tile %ux%u, Metal's %lux%lu: its tiled levels go whole", t->d.format, tw, th, (unsigned long)ts.width, (unsigned long)ts.height); nvn_tiled = 0; }
+    // MKW renders into these two-layer signed-normal arrays after uploading
+    // them. tex_upgrade otherwise makes a dense copy of both slices and the
+    // sparse allocation stays in this table. Restrict the opt-in to fully
+    // tiled arrays that fit even without sharing and need no mip tail.
+    int rt = g_sparse_rt && d.pixelFormat == MTLPixelFormatRGBA8Snorm &&
+             layers == 2 && nvn_tiled >= (int)d.mipmapLevelCount && t->L.size <= sparse_layers_cap();
     NvSparseLayers *e = all[@(t->serial)];
     if (!e) {
         d.storageMode = MTLStorageModePrivate; d.hazardTrackingMode = MTLHazardTrackingModeUntracked; d.placementSparsePageSize = MTLSparsePageSize64;
-        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+        id<MTLTexture> mt = nil;
+        if (rt) {
+            MTLTextureDescriptor *rd = [d copy];
+            rd.usage |= MTLTextureUsageRenderTarget;
+            mt = [g_dev newTextureWithDescriptor:rd];
+            if (mt && mt.firstMipmapInTail < rd.mipmapLevelCount) mt = nil;
+            if (mt) MLOG("sparse render target ser=%llu %lux%lu, independent writable tiles (DM_SPARSE_RT=0 off)",
+                         (unsigned long long)t->serial, (unsigned long)rd.width, (unsigned long)rd.height);
+        }
+        if (!mt) mt = [g_dev newTextureWithDescriptor:d];
         if (!mt) { RED_ONCE(903, "no sparse texture for %ux%ux%u format %#x target %d: backing it whole", t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target); return nil; }
         res_add(mt);
         e = [NvSparseLayers new]; e->tex = mt; all[@(t->serial)] = e;
@@ -2522,7 +2667,15 @@ static id<MTLTexture> sparse_layers_upload(const tex_t *t, MTLTextureDescriptor 
     id<MTLTexture> mt = e->tex;
     NSUInteger first = mt.firstMipmapInTail, levels = mt.mipmapLevelCount;
     unsigned tiled = (unsigned)MIN(MIN((NSUInteger)MAX(nvn_tiled, 0), first), levels); if (tiled > 16) tiled = 16;
-    if (!e->bound) { uint32_t n = 0; for (unsigned l = 0; l < tiled; l++) { e->off[l] = n; n += ((MAX(t->d.width >> l, 1u) + tw - 1) / tw) * ((MAX(t->d.height >> l, 1u) + th - 1) / th); } e->per_layer = n; e->bound = calloc((size_t)n * layers + 1, 1); }
+    if (!e->bound) { uint32_t n = 0; for (unsigned l = 0; l < tiled; l++) { e->off[l] = n; n += ((MAX(t->d.width >> l, 1u) + tw - 1) / tw) * ((MAX(t->d.height >> l, 1u) + th - 1) / th); } e->per_layer = n; e->bound = calloc((size_t)n * layers + 1, sizeof *e->bound); }
+    int unmap = sparse_unmap_on(), share = sparse_share_on(); unsigned released0 = (unsigned)e->released, shared_now = 0;
+    // A render pass can write different pixels to virtual tiles that were
+    // initialized from the same guest page. Keep those destinations distinct.
+    if (rt && (mt.usage & MTLTextureUsageRenderTarget)) share = 0;
+    if (share && !e->share) e->share = [NSMutableDictionary new];
+    // Diagnostic in the log line: how many distinct physical 64 KB tiles back this update's mapped tiles (fewer than the tiles: several layers share physical memory)
+    static int phys_logs, phys_on = -1; if (phys_on < 0) phys_on = getenv("DM_NVN_ALLOCPROF") != NULL;   // diagnostic only: a locked lookup per tile
+    NSMutableSet *phys_seen = phys_on && phys_logs < 40 ? [NSMutableSet set] : nil; unsigned seen_tiles = 0;
     uint64_t tail_tiles = first < levels ? (mt.tailSizeInBytes + SPARSE_TILE - 1) / SPARSE_TILE : 0;
     for (NSUInteger l = tiled; l < MIN(first, levels); l++) tail_tiles += (uint64_t)((MAX(t->d.width >> l, 1u) + ts.width - 1) / ts.width) * ((MAX(t->d.height >> l, 1u) + ts.height - 1) / ts.height);
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
@@ -2532,23 +2685,37 @@ static id<MTLTexture> sparse_layers_upload(const tex_t *t, MTLTextureDescriptor 
     for (unsigned y = 0; y < layers; y++) {
         uint64_t a = base + y * ls;
         if (e->stamp && !nvn_sparse_since(t->pool, a, ls, e->gen, e->stamp)) continue;
-        if (!nvn_sparse_mapped_bytes(t->pool, a, ls)) continue;
+        int layer_mapped = nvn_sparse_mapped_bytes(t->pool, a, ls) != 0;
+        if (!layer_mapped && !unmap) continue;
         for (unsigned l = 0; l < tiled; l++) {
             uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u), nx = (w + tw - 1) / tw, ny = (h + th - 1) / th;
             uint64_t lo = a + nvn_tex_level_offset(&t->d, l), lsz = (uint64_t)nx * ny * SPARSE_TILE;
-            if (!nvn_sparse_mapped_bytes(t->pool, lo, lsz)) continue;
+            if (!layer_mapped || !nvn_sparse_mapped_bytes(t->pool, lo, lsz)) {   // nothing of this level is mapped: tiles bound here go
+                if (unmap) for (uint32_t i = 0; i < nx * ny; i++) { uint32_t *bd = &e->bound[(size_t)y * e->per_layer + e->off[l] + i]; if (*bd) sl_release_tile(e, bd, MTLRegionMake3D(i % nx, i / nx, 0, 1, 1, 1), l, y); }
+                continue;
+            }
             unsigned lth, ltd; nvn_tex_level_tiles(&t->d, l, &lth, &ltd);
             uint32_t pitch = tw / bw * bpb, rows = th / bh;
             id<MTLBuffer> stg = nil; size_t off = 0, cap = 0;
             for (uint32_t i = 0; i < nx * ny; i++) {
-                uint64_t ta = lo + (uint64_t)i * SPARSE_TILE; uint8_t *bd = &e->bound[(size_t)y * e->per_layer + e->off[l] + i];
-                if (!nvn_sparse_mapped_bytes(t->pool, ta, SPARSE_TILE)) continue;
+                uint64_t ta = lo + (uint64_t)i * SPARSE_TILE; uint32_t *bd = &e->bound[(size_t)y * e->per_layer + e->off[l] + i];
+                if (!nvn_sparse_mapped_bytes(t->pool, ta, SPARSE_TILE)) { if (unmap && *bd) sl_release_tile(e, bd, MTLRegionMake3D(i % nx, i / nx, 0, 1, 1, 1), l, y); continue; }
                 if (*bd && !nvn_sparse_since(t->pool, ta, SPARSE_TILE, e->gen, e->stamp)) continue;
+                seen_tiles++;
                 uint32_t tx = i % nx, ty = i / nx;
+                uint64_t key = 0;
+                if (share) {   // the physical tile and the level's block height (the bytes' layout in the tile) find a slot already holding this memory
+                    const void *ph = nvn_sparse_tile_phys(t->pool, ta, SPARSE_TILE); key = ph ? (uint64_t)(uintptr_t)ph | (uint64_t)lth << 56 : 0;
+                    if (*bd && (*bd - 1 >= e->ref_cap || e->skey[*bd - 1] != key)) { sl_drop_slot(e, *bd); *bd = 0; }   // remapped onto other memory: mapped anew below
+                    NSNumber *hit = !*bd && key ? e->share[@(key)] : nil;
+                    if (hit) { uint32_t slot = hit.unsignedIntValue; e->ref[slot - 1]++; sl_map_tile(e, slot, MTLRegionMake3D(tx, ty, 0, 1, 1, 1), l, y); *bd = slot; shared_now++; e->shared++; }
+                }
+                if (phys_seen) { const void *ph = nvn_sparse_phys(t->pool, ta); if (ph) { [phys_seen addObject:@((uintptr_t)ph)]; if (!e->phys_all) e->phys_all = [NSMutableSet set]; [e->phys_all addObject:@((uintptr_t)ph)]; } }
                 if (!*bd) {
-                    int64_t at = sl_take(e, 1);
-                    if (at < 0) { RED_ONCE(904, "sparse texture %ux%ux%u format %#x: tiles past %llu MB stay zero", t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)(sparse_layers_cap() >> 20)); continue; }
-                    sl_map(e, MTLRegionMake3D(tx, ty, 0, 1, 1, 1), l, y, (NSUInteger)at); *bd = 1; new_tiles++;
+                    uint32_t slot = sl_take_tile(e);
+                    if (!slot) { RED_ONCE(904, "sparse texture %ux%ux%u format %#x: tiles past %llu MB stay zero", t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)(sparse_layers_cap() >> 20)); continue; }
+                    sl_map_tile(e, slot, MTLRegionMake3D(tx, ty, 0, 1, 1, 1), l, y); *bd = slot; new_tiles++;
+                    if (share) { sl_ref_room(e, slot - 1); e->ref[slot - 1] = 1; e->skey[slot - 1] = key; if (key) e->share[@(key)] = @(slot); }
                 }
                 if (!stg || off + SPARSE_TILE > cap) { if (!stg) up_begin(); cap = (size_t)MIN(nx * ny - i, 256u) * SPARSE_TILE; stg = [g_dev newBufferWithLength:cap options:MTLResourceStorageModeShared]; res_add(stg); [g_up_keep addObject:stg]; off = 0; }
                 nvn_sparse_copy(t->pool, raw, ta, SPARSE_TILE);
@@ -2561,7 +2728,7 @@ static id<MTLTexture> sparse_layers_upload(const tex_t *t, MTLTextureDescriptor 
             if (stg) { sl_flush(e); up_flush(); }
         }
         // the rest of the layer, in one piece
-        if (tiled >= levels) continue;
+        if (!layer_mapped || tiled >= levels) continue;
         uint64_t rest = nvn_tex_level_offset(&t->d, tiled);
         if (!nvn_sparse_mapped_bytes(t->pool, a + rest, ls - rest)) continue;
         if (e->tail[y] && !nvn_sparse_since(t->pool, a + rest, ls - rest, e->gen, e->stamp)) continue;
@@ -2599,8 +2766,102 @@ static id<MTLTexture> sparse_layers_upload(const tex_t *t, MTLTextureDescriptor 
     sl_flush(e);
     e->gen = gen; e->stamp = now;
     if (stamp) { *stamp = now; nvn_sparse_protect(t->pool, base, t->L.size); }
-    static int nl; if (nl++ < 40) MLOG("sparse texture ser=%llu %ux%ux%u format %#x levels %lu (NVN tiled %d, Metal tail from %lu, tile %lux%lu): %.0f MB; %u tiles newly backed, %u tiles and %u tails uploaded, %.0f MB in all", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long)levels, nvn_tiled, (unsigned long)first, (unsigned long)ts.width, (unsigned long)ts.height, t->L.size / 1048576.0, new_tiles, up_tiles, up_tails, e->used / 1048576.0);
+    static int nl, nr; unsigned released = (unsigned)(e->released - released0); if (nl++ < 40 || ((released || shared_now) && nr++ < 60)) MLOG("sparse texture ser=%llu %ux%ux%u format %#x levels %lu (NVN tiled %d, Metal tail from %lu, tile %lux%lu): %.0f MB; %u tiles newly backed, %u tiles and %u tails uploaded, %.0f MB in all; %u tiles released, %u free for reuse (DM_SPARSE_UNMAP); %u tiles mapped onto memory another tile holds (%llu since the start, DM_SPARSE_SHARE); %u tiles processed on %u distinct physical tiles; since the start %llu tiles backed on %lu distinct physical tiles", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long)levels, nvn_tiled, (unsigned long)first, (unsigned long)ts.width, (unsigned long)ts.height, t->L.size / 1048576.0, new_tiles, up_tiles, up_tails, e->used / 1048576.0, released, e->nfreed, shared_now, (unsigned long long)e->shared, seen_tiles, (unsigned)phys_seen.count, (unsigned long long)(e->used / SPARSE_TILE), (unsigned long)e->phys_all.count); if (phys_seen) phys_logs++;
     return mt;
+}
+
+// ---------- Sparse storage textures (DM_SPARSE_STORE, on by default; 0 = off) ----------
+// A texture the GPU writes (a render target or image) in a sparse pool got a full Metal allocation, while on the console only its mapped 64 KB tiles have memory: Mario Kart World
+// creates ten of them (16384x16384 R8 and 8192x8192 32-bit, ~350 MB each, 3.1 GB in all) with 0-5 MB mapped. Here such a texture is a placement sparse texture: each tile of its
+// tiled levels the game has mapped gets a heap tile (sl_take_tile), one it unmaps gives it back (sl_release_tile), and the levels in a layer's tail are backed whole. An unmapped
+// tile reads zero and drops writes, as on the console. The mappings follow the game's at the start of each submission when any sparse pool's page table changed
+// (sparse_store_sync), so a tile is backed before the submission that draws into it. Its content is the GPU's: nothing is uploaded from guest memory
+@interface NvSparseStore : NSObject { @public NvSparseLayers *e; tex_t t; uint32_t tw, th; unsigned tiled, layers; uint64_t pool_gen; } @end
+@implementation NvSparseStore @end
+static int sparse_store_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_SPARSE_STORE"); v = !(e && *e == '0'); } return v; }
+static NSMutableArray<NvSparseStore *> *g_ss; static uint64_t g_ss_gen, g_ss_tiles_now;
+static pthread_mutex_t g_ss_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t *g_ss_dead; static size_t g_ss_dead_n, g_ss_dead_cap;
+static void ss_update(NvSparseStore *ss) {
+    NvSparseLayers *e = ss->e; const tex_t *t = &ss->t; id<MTLTexture> mt = e->tex;
+    NSUInteger first = mt.firstMipmapInTail, levels = mt.mipmapLevelCount;
+    uint64_t ls = t->L.layer_size, base = (uint64_t)(uintptr_t)t->mem, gen = nvn_sparse_gen(), now = nvn_dirty_now();
+    MTLSize mts = [g_dev sparseTileSizeWithTextureType:mt.textureType pixelFormat:mt.pixelFormat sampleCount:1 sparsePageSize:MTLSparsePageSize64];
+    uint64_t tail_tiles = first < levels ? (mt.tailSizeInBytes + SPARSE_TILE - 1) / SPARSE_TILE : 0;
+    for (NSUInteger l = ss->tiled; l < MIN(first, levels); l++) tail_tiles += (uint64_t)((MAX(t->d.width >> l, 1u) + mts.width - 1) / mts.width) * ((MAX(t->d.height >> l, 1u) + mts.height - 1) / mts.height);
+    for (unsigned y = 0; y < ss->layers; y++) {
+        uint64_t a = base + y * ls;
+        if (!e->tail[y] && ss->tiled < levels) {   // the tail levels: backed whole, once
+            int64_t at = sl_take(e, (uint32_t)tail_tiles);
+            if (at >= 0) { NSUInteger k = (NSUInteger)at;
+                for (NSUInteger l = ss->tiled; l < MIN(first, levels); l++) { NSUInteger nx = (MAX(t->d.width >> l, 1u) + mts.width - 1) / mts.width, ny = (MAX(t->d.height >> l, 1u) + mts.height - 1) / mts.height; sl_map(e, MTLRegionMake3D(0, 0, 0, nx, ny, 1), l, y, k); k += nx * ny; }
+                if (first < levels) { NSUInteger n = (mt.tailSizeInBytes + SPARSE_TILE - 1) / SPARSE_TILE; if (n) sl_map(e, MTLRegionMake3D(0, 0, 0, n, 1, 1), first, y, k); }
+                e->tail[y] = 1; }
+        }
+        for (unsigned l = 0; l < ss->tiled; l++) {
+            uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u), nx = (w + ss->tw - 1) / ss->tw, ny = (h + ss->th - 1) / ss->th;
+            uint64_t lo = a + nvn_tex_level_offset(&t->d, l); uint32_t *bl = &e->bound[(size_t)y * e->per_layer + e->off[l]];
+            static uint8_t *mp; static uint32_t mp_cap; if (nx * ny > mp_cap) { mp_cap = nx * ny; mp = realloc(mp, mp_cap); }
+            nvn_sparse_tiles_mapped(t->pool, lo, nx * ny, SPARSE_TILE, mp);   // one pass under one lock (a lookup per tile cost ~100,000 locks a submission while the game streamed)
+            for (uint32_t i = 0; i < nx * ny; i++) {
+                int m = mp[i];
+                if (m && !bl[i]) { uint32_t slot = sl_take_tile(e);
+                    if (!slot) { RED_ONCE(907, "sparse storage texture %ux%u format %#x: tiles past %llu MB stay unbacked", t->d.width, t->d.height, t->d.format, (unsigned long long)(sparse_layers_cap() >> 20)); continue; }
+                    sl_map_tile(e, slot, MTLRegionMake3D(i % nx, i / nx, 0, 1, 1, 1), l, y); bl[i] = slot; g_ss_tiles_now++; }
+                else if (!m && bl[i]) { sl_release_tile(e, &bl[i], MTLRegionMake3D(i % nx, i / nx, 0, 1, 1, 1), l, y); g_ss_tiles_now--; }
+            }
+        }
+    }
+    sl_flush(e); e->gen = gen; e->stamp = now; (void)base; (void)ls;
+}
+static id<MTLTexture> sparse_store_new(const tex_t *t, MTLTextureDescriptor *d) {
+    if (!sparse_store_on() || !g_q4 || !t->pool || !nvn_sparse_pool(t->pool) || t->L.size < SPARSE_LAYERS_MIN || (t->d.target != 1 && t->d.target != 4) || rb_packed_shift(t->d.format) || d.sampleCount > 1) return nil;
+    unsigned layers = t->d.target == 4 ? t->d.depth : 1; if (layers > SPARSE_LAYERS_MAX) return nil;
+    uint32_t tw, th, td; int nvn_tiled = nvn_tex_sparse_tiles(&t->d, &tw, &th, &td); if (nvn_tiled <= 0) return nil;
+    MTLTextureDescriptor *sd = [d copy]; sd.storageMode = MTLStorageModePrivate; sd.hazardTrackingMode = MTLHazardTrackingModeUntracked; sd.placementSparsePageSize = MTLSparsePageSize64;
+    MTLSize ts = [g_dev sparseTileSizeWithTextureType:sd.textureType pixelFormat:sd.pixelFormat sampleCount:1 sparsePageSize:MTLSparsePageSize64];
+    if (ts.width != tw || ts.height != th) { RED_ONCE(908, "sparse storage texture format %#x: NVN's tile %ux%u, Metal's %lux%lu: allocated whole", t->d.format, tw, th, (unsigned long)ts.width, (unsigned long)ts.height); return nil; }
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:sd]; if (!mt) return nil;
+    NvSparseStore *ss = [NvSparseStore new]; ss->t = *t; ss->tw = tw; ss->th = th; ss->layers = layers;
+    NvSparseLayers *e = [NvSparseLayers new]; e->tex = mt; ss->e = e;
+    unsigned tiled = (unsigned)MIN(MIN((NSUInteger)nvn_tiled, mt.firstMipmapInTail), mt.mipmapLevelCount); if (tiled > 16) tiled = 16; ss->tiled = tiled;
+    uint32_t n = 0; for (unsigned l = 0; l < tiled; l++) { e->off[l] = n; n += ((MAX(t->d.width >> l, 1u) + tw - 1) / tw) * ((MAX(t->d.height >> l, 1u) + th - 1) / th); }
+    e->per_layer = n; e->bound = calloc((size_t)n * layers + 1, sizeof *e->bound);
+    res_add(mt);
+    ss_update(ss);
+    pthread_mutex_lock(&g_ss_mu); if (!g_ss) g_ss = [NSMutableArray new]; [g_ss addObject:ss]; pthread_mutex_unlock(&g_ss_mu);
+    static int nl; if (nl++ < 24) MLOG("sparse storage texture ser=%llu %ux%ux%u format %#x: %.0f MB whole, %.0f MB backed now (DM_SPARSE_STORE=0: whole)", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, [g_dev heapTextureSizeAndAlignWithDescriptor:d].size / 1048576.0, e->used / 1048576.0);
+    return mt;
+}
+static void sparse_store_finalized(uint64_t serial) {   // any thread (TextureFinalize)
+    if (!sparse_store_on()) return;
+    pthread_mutex_lock(&g_ss_mu);
+    if (g_ss_dead_n == g_ss_dead_cap) { g_ss_dead_cap = g_ss_dead_cap ? g_ss_dead_cap * 2 : 64; g_ss_dead = realloc(g_ss_dead, g_ss_dead_cap * sizeof *g_ss_dead); }
+    g_ss_dead[g_ss_dead_n++] = serial;
+    pthread_mutex_unlock(&g_ss_mu);
+}
+// At the start of each submission (mtl_sub_begin, the submit thread): finalized textures leave the list (their heaps go with their Metal texture, as in sparse_layers_retire), then
+// the mappings follow the page tables if any changed
+static void sparse_store_sync(void) {
+    static NSMutableArray<NvSparseRetired *> *retired;
+    if (!g_ss.count && !(g_sparse_drain && retired.count)) return;
+    if (!retired) retired = [NSMutableArray new];
+    pthread_mutex_lock(&g_ss_mu);
+    for (size_t i = 0; i < g_ss_dead_n; i++) for (NSUInteger k = 0; k < g_ss.count; k++) if (g_ss[k]->t.serial == g_ss_dead[i]) {
+        NvSparseStore *ss = g_ss[k]; NvSparseRetired *r = [NvSparseRetired new]; r->tex = ss->e->tex; r->heaps = ss->e->heaps ?: @[]; r->serial = ss->t.serial; r->used = ss->e->used;
+        free(ss->e->bound); ss->e->bound = NULL; free(ss->e->freed); ss->e->freed = NULL; ss->e->tex = nil; [g_ss removeObjectAtIndex:k]; [retired addObject:r]; break; }
+    g_ss_dead_n = 0;
+    NSArray<NvSparseStore *> *list = [g_ss copy];
+    pthread_mutex_unlock(&g_ss_mu);
+    for (NSInteger i = (NSInteger)retired.count - 1; i >= 0; i--) {
+        NvSparseRetired *r = retired[(NSUInteger)i]; if (r->tex) continue;
+        for (id<MTLHeap> h in r->heaps) { res_remove(h); g_sparse_heap_bytes -= h.size; }
+        [retired removeObjectAtIndex:(NSUInteger)i];
+    }
+    uint64_t gen = nvn_sparse_gen(); if (gen == g_ss_gen) return; g_ss_gen = gen;
+    for (NvSparseStore *ss in list) {   // only a texture whose own pool had a mapping request since its last pass
+        uint64_t pg = nvn_sparse_pool_gen(ss->t.pool); if (pg == ss->pool_gen) continue;
+        ss->pool_gen = pg; ss_update(ss);
+    }
 }
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, MTLTextureUsage keep) {
     MTLTextureDescriptor *d = tex_desc(t, 1);
@@ -3019,6 +3280,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
     if (packaged) {
         NvPkg *pk = [have isKindOfClass:[NvPkg class]] ? have : nil;   // resolved as GPU-only before the CPU wrote it: dropped and rebuilt as packaged
         if (pk) {   // Already uploaded: check the covered pages only if there has been a guest write since the last check
+            pk->used = pkg_tick();
             if (g_nabs) pkg_absorb_take(pk, t);
             if (g_nabsp && pkg_absorb_waits(t->serial)) return pk->view ? pk->view : pk->tex;
             uint64_t now = nvn_dirty_now();
@@ -3038,7 +3300,7 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
             pk->seen = now;
             if (clean && atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && up_lost_take(pk->tex)) { clean = 0; uint64_t k = atomic_load(&g_up_lost_redo); if (k <= 3 || !atomic_load(&g_up_lost_n)) MLOG("re-uploading a texture whose upload was dropped ser=%llu (%llu in total, %d left in the record)", (unsigned long long)t->serial, (unsigned long long)k, atomic_load(&g_up_lost_n)); }
             if (clean) {
-                if (dirtycheck() && !pk->sparse && full_hash(t->mem, t->L.size) != pk->hash && !g_pkg_miss++)
+                if (dirtycheck() && !pk->sparse && full_hash(t->mem, pool_span(t)) != pk->hash && !g_pkg_miss++)
                     MLOG("[RED] dirty-page miss: texture ser=%llu pool content changed but was not detected", t->serial);
                 return pk->view ? pk->view : pk->tex;
             }
@@ -3052,15 +3314,15 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
                 if (pk->spare && pk->spare != nt) defer_obj_release(pk->spare);   // still in use, or of another shape: retired as before
                 if (pk->sparse) sparse_view(pk, t);
                 zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "re-upload");
-                pk->spare = old; pk->spare_fence = g_fence + 1; g_ser_gen++; pk->stamp = st; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = st; g_pkg_reuploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, t->L.size); pkg_edges_take(pk, t); }
+                pk->spare = old; pk->spare_fence = g_fence + 1; g_ser_gen++; pk->stamp = st; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = st; g_pkg_reuploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, pool_span(t)); pkg_edges_take(pk, t); }
             return pk->view ? pk->view : pk->tex;
         }
         pk = [NvPkg new];
-        pk->sparse = t->pool && nvn_sparse_pool(t->pool); pk->vgen = pk->vseen = nvn_sparse_gen();
+        pk->sparse = t->pool && nvn_sparse_pool(t->pool); pk->vgen = pk->vseen = nvn_sparse_gen(); pk->used = pkg_tick();
         pk->tex = pkg_upload(t, &pk->stamp, nil, 0);
         if (!pk->tex) return nil;
         pk->span = nvn_dirty_span(t->mem, t->L.size);
-        pk->seen = pk->stamp; g_pkg_uploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, t->L.size);   // "nothing written since" starts at the stamp: a write that faulted during the upload moved "now" past it
+        pk->seen = pk->stamp; g_pkg_uploads++; if (dirtycheck() && !pk->sparse) pk->hash = full_hash(t->mem, pool_span(t));   // "nothing written since" starts at the stamp: a write that faulted during the upload moved "now" past it
         pkg_edges_take(pk, t);
         if (pk->sparse) sparse_view(pk, t);
         zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "upload");
@@ -3130,8 +3392,15 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
         MTLTextureDescriptor *d = tex_desc(t, 0);
         if (!d) return nil;
         mt = image_texture(t, d);
+        if (!mt) mt = sparse_store_new(t, d);
         if (!mt) { mt = [g_dev newTextureWithDescriptor:d];
-            if (mt) { res_add(mt); if (!tex_init_fill(t, mt)) tex_zero_fill(mt); } }
+            if (mt) { res_add(mt); if (!tex_init_fill(t, mt)) tex_zero_fill(mt); }
+            // A texture of 128 MB or more: is its storage sparse on the console (only its mapped tiles have memory), and how much of it is mapped (the memory readout's largest
+            // plain textures: Mario Kart World keeps 16384x16384 R8 and 8192x8192 32-bit ones, ~350 MB each here)
+            if (mt && mt.allocatedSize >= (128u << 20)) { static int nl; if (nl++ < 24) { int sp = t->pool && nvn_sparse_pool(t->pool);
+                MLOG("large storage texture ser=%llu %ux%ux%u format %#x target %d levels %u texture flags %#x: %llu MB here; pool flags %#x, sparse %d, mapped %llu of %llu MB",
+                     (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, t->d.flags, (unsigned long long)(mt.allocatedSize >> 20),
+                     t->pool ? t->pool->flags : 0, sp, sp ? (unsigned long long)(nvn_sparse_mapped_bytes(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size) >> 20) : 0ull, (unsigned long long)(t->L.size >> 20)); } } }
         if (!mt) { RED_ONCE(2, "failed to create MTLTexture %ux%u format %#x target %d", t->d.width, t->d.height, t->d.format, t->d.target); return nil; }
     }
     if (g_allocprof > 0) { static int n; if (n++ < 30 || n % 500 == 0) MLOG("new texture (%s) #%d ser=%llu %ux%ux%u format %#x target %d levels %u storage %p", __func__, n, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, (void *)t->mem); }
@@ -3145,6 +3414,41 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
     tex_put(t->serial, mt);
     return mt;
 }
+// Sparse uploads update the same placement texture in place. Its "spare"
+// can be the very same object, in which case counting it twice inflates MiB.
+static uint64_t pkg_bytes(NvPkg *k) {
+    return k->tex.allocatedSize + (k->spare != k->tex ? k->spare.allocatedSize : 0);
+}
+// DM_NVN_MEM_LIFE=1: distinguish churn from retention without walking the
+// process VM every second. The three serial tables are counted in priority
+// order (live, finalized, alias). Pool buffers wrap game pages with no copy.
+typedef struct {
+    uint64_t ghosts, aliases, sparse, dynamic, tiny, spare;
+} life_bytes;
+static uint64_t texture_bytes(id o) {
+    if ([o isKindOfClass:[NvPkg class]]) return pkg_bytes(o);
+    return [o conformsToProtocol:@protocol(MTLTexture)] ? [(id<MTLTexture>)o allocatedSize] : 0;
+}
+static void mem_life(unsigned long long frame, life_bytes b) { @autoreleasepool {
+    uint64_t adds, completed = g_done, pending = 0;
+    unsigned ready = 0, releases = 0, pools;
+    pthread_mutex_lock(&g_mu);
+    adds = g_pool_adds; pools = g_npool;
+    pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_deferred_mu);
+    for (NvDeferredRelease *d in g_deferred) {
+        ready += d->fence <= completed;
+        if (d->keep_resident) continue;
+        releases++;
+        if ([d->object conformsToProtocol:@protocol(MTLResource)]) pending += [(id<MTLResource>)d->object allocatedSize];
+        else if ([d->object isKindOfClass:[NvPkg class]]) pending += pkg_bytes(d->object);
+    }
+    pthread_mutex_unlock(&g_deferred_mu);
+    MLOG("lifetimes frame %llu: Metal pools %u live / %llu added / %llu removed, deferred %u releases (%llu MiB), %u entries past fence, "
+         "ghost-only %llu MiB, alias-only %llu MiB, packaged excluded from eviction %llu MiB (sparse %llu, dynamic %llu, small %llu), distinct spares %llu MiB",
+         frame, pools, adds, adds - pools, releases, pending >> 20, ready, b.ghosts >> 20, b.aliases >> 20,
+         (b.sparse + b.dynamic + b.tiny) >> 20, b.sparse >> 20, b.dynamic >> 20, b.tiny >> 20, b.spare >> 20);
+} }
 // Memory readout line (always on, low frequency, capped): resident memory, GPU allocated, deferred-release queue, residency set object count, registered memory pools / peak / tracking table capacity, cumulative texture re-uploads.
 // Purpose: pin down "crashes with no log". The system gives no notice before killing a process for memory, so only readouts left beforehand can show which number kept climbing.
 // Called by the frame hook every 300 frames; printed only when resident or GPU allocated changed by ≥ 64 MB since the last line, otherwise one line every 3000 frames; capped at 400 lines per game. All integers (the frame hook runs on the guest thread's small stack, so no floating-point formatting)
@@ -3156,22 +3460,73 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     pthread_mutex_lock(&g_res_mu); unsigned long nr = (unsigned long)g_res_objects.count; pthread_mutex_unlock(&g_res_mu);
     int live = 0, peak = 0, cap = 0; nvn_dirty_stat(&live, &peak, &cap);
     pthread_mutex_lock(&g_smu); unsigned ns = g_by_serial.n, ashared = g_alias.n, nghost = g_ghost.n; uint64_t ghost_puts = g_ghost_puts;
-    unsigned aorph = 0;   // shared textures no live texture object or finalized serial resolves to: kept only until their storage is taken over or their pool goes (alias_take_over)
+    unsigned kinds[3] = {0}; unsigned long long kind_mb[2] = {0};
+    // Diagnostics only (DM_NVN_MEM_LIFE, DM_MEMSTAT or DM_NVN_ALLOCPROF): the breakdown by kind and the 8 largest plain textures ask Metal for the size of every object under g_smu, which the
+    // renderer takes too, so they stay off in play (they were on in every session while Mario Kart World ran 3 fps below a build without them; not measured alone)
+    life_bytes bytes = {0};
+    static int life = -1, top_on = -1;
+    if (life < 0) { const char *e = getenv("DM_NVN_MEM_LIFE"); life = e && atoi(e); }
+    if (top_on < 0) top_on = life || getenv("DM_MEMSTAT") != NULL || getenv("DM_NVN_ALLOCPROF") != NULL;
+    enum { NGRP = 96 }; uint64_t grp_d[NGRP], grp_b[NGRP]; unsigned grp_n[NGRP], ngrp = 0;   // plain textures grouped by shape (width, height, layers, format): count and bytes
+    uint64_t top_sz[8] = {0}, top_d[8] = {0};   // held by serial: plain textures, packaged textures (their Metal copies, spares included), programs and the rest
+    unsigned aorph = 0, ndup = 0;   // shared textures no live texture object or finalized serial resolves to: kept only until their storage is taken over or their pool goes (alias_take_over)
     { CFMutableSetRef held = CFSetCreateMutable(NULL, 0, NULL);
-      for (uint32_t i = 0; i < g_by_serial.cap; i++) if (g_by_serial.vals[i]) CFSetAddValue(held, g_by_serial.vals[i]);
-      for (uint32_t i = 0; i < g_ghost.cap; i++) if (g_ghost.vals[i]) CFSetAddValue(held, g_ghost.vals[i]);
-      for (uint32_t i = 0; i < g_alias.cap; i++) if (g_alias.vals[i] && !CFSetContainsValue(held, g_alias.vals[i])) aorph++;
+      for (uint32_t i = 0; i < g_by_serial.cap; i++) if (g_by_serial.vals[i]) {
+          int dup = CFSetContainsValue(held, g_by_serial.vals[i]); if (!dup) CFSetAddValue(held, g_by_serial.vals[i]); else ndup++;   // one Metal object behind several serials (shared storage) counts once
+          __unsafe_unretained id o = (__bridge id)g_by_serial.vals[i];
+          if (!top_on || dup) continue;
+          if ([o conformsToProtocol:@protocol(MTLTexture)]) { id<MTLTexture> x = (id<MTLTexture>)o; uint64_t sz = x.allocatedSize; kinds[0]++; kind_mb[0] += sz;
+              if (top_on) { int k = 0; while (k < 8 && top_sz[k] >= sz) k++; if (k < 8) { for (int j = 7; j > k; j--) { top_sz[j] = top_sz[j - 1]; top_d[j] = top_d[j - 1]; }
+                  top_sz[k] = sz; top_d[k] = (uint64_t)x.width | (uint64_t)x.height << 16 | (uint64_t)MIN(x.arrayLength * x.depth, 0xffffu) << 32 | (uint64_t)MIN(x.pixelFormat, 0xffffu) << 48; }
+                  uint64_t gd = (uint64_t)x.width | (uint64_t)x.height << 16 | (uint64_t)MIN(x.arrayLength * x.depth, 0xffffu) << 32 | (uint64_t)MIN(x.pixelFormat, 0xffffu) << 48; unsigned g = 0;
+                  while (g < ngrp && grp_d[g] != gd) g++;
+                  if (g == ngrp && ngrp < NGRP) { grp_d[g] = gd; grp_b[g] = 0; grp_n[g] = 0; ngrp++; }
+                  if (g < ngrp) { grp_b[g] += sz; grp_n[g]++; } } }
+          else if ([o isKindOfClass:[NvPkg class]]) {
+              NvPkg *k = (NvPkg *)o;
+              uint64_t size = pkg_bytes(k);
+              kinds[1]++; kind_mb[1] += size;
+              if (life) {
+                  if (k->sparse) bytes.sparse += size;
+                  else if (k->spare || k->view) bytes.dynamic += size;
+                  else if (size < 65536) bytes.tiny += size;
+                  if (k->spare != k->tex) bytes.spare += k->spare.allocatedSize;
+              }
+          }
+          else kinds[2]++;
+      }
+      for (uint32_t i = 0; i < g_ghost.cap; i++) if (g_ghost.vals[i]) {
+          if (life && !CFSetContainsValue(held, g_ghost.vals[i])) bytes.ghosts += texture_bytes((__bridge id)g_ghost.vals[i]);
+          CFSetAddValue(held, g_ghost.vals[i]);
+      }
+      for (uint32_t i = 0; i < g_alias.cap; i++) if (g_alias.vals[i] && !CFSetContainsValue(held, g_alias.vals[i])) {
+          aorph++;
+          if (life) {
+              bytes.aliases += texture_bytes((__bridge id)g_alias.vals[i]);
+              CFSetAddValue(held, g_alias.vals[i]);
+          }
+      }
       CFRelease(held); }
     pthread_mutex_unlock(&g_smu);
     unsigned long dead_n = 0; unsigned long long dead_mb = 0;
+    if (life) mem_life(frame, bytes);
     // Objects read from a weak table come back retained + autoreleased: the frame hook runs on a guest thread with no autorelease pool that drains, so without this wrapper every buffer counted would be pinned for good (the readout creating the leak itself)
-    int pres = 0; @autoreleasepool { pthread_mutex_lock(&g_mu); pres = g_pool_res_n; for (id<MTLBuffer> b in g_dead_pools) { dead_n++; dead_mb += b.length; } pthread_mutex_unlock(&g_mu); } dead_mb >>= 20;   // host objects held by serial (textures / packaged textures / programs): if it climbs along with GPU allocated, textures are not being released
+    int pres = 0; uint64_t pool_b = 0, pool_rb = 0; @autoreleasepool { pthread_mutex_lock(&g_mu); pres = g_pool_res_n; for (int i = 0; i < g_npool; i++) { uint64_t n = g_pools[i].hi - g_pools[i].lo; pool_b += n; if (g_pools[i].res) pool_rb += n; } for (id<MTLBuffer> b in g_dead_pools) { dead_n++; dead_mb += b.length; } pthread_mutex_unlock(&g_mu); } dead_mb >>= 20;   // host objects held by serial (textures / packaged textures / programs): if it climbs along with GPU allocated, textures are not being released
     // os_proc_available_memory: how far this process is from being terminated by the system for memory, iOS only; the Mac writes "none". On a phone, a crash with no log is most likely this number reaching 0
     char avail[32] = "none";
 #if TARGET_OS_IPHONE
     snprintf(avail, sizeof avail, "%llu MB", (unsigned long long)(os_proc_available_memory() >> 20));
 #endif
-    MLOG("memory up to frame %llu: resident %llu MB, GPU allocated %llu MB, deferred-release queue %lu, residency set %lu, serial objects %u, memory pools %d (resident %d; peak %d / tracking table capacity %d; freed but alive %lu, %llu MB), shared textures %u (%u of them unreferenced; evicted with pools %llu, on storage takeover %llu in total), texture re-uploads %llu in total, per-frame arena blocks created %llu in total, finalized textures still referenced %u (small table, %llu put in total); headroom to the system memory limit %s", frame, rss_mb, gpu, nd, nr, ns, live, pres, peak, cap, dead_n, dead_mb, ashared, aorph, (unsigned long long)g_alias_evicted, (unsigned long long)g_alias_taken, (unsigned long long)g_pkg_reuploads, (unsigned long long)g_arena_made, nghost, (unsigned long long)ghost_puts, avail);
+    MLOG("memory up to frame %llu: resident %llu MB, GPU allocated %llu MB, deferred-release queue %lu, residency set %lu, serial objects %u (%u textures %llu MB, %u packaged textures %llu MB, %u other), memory pools %d (%llu MB; resident %d, %llu MB; sparse tile heaps %llu MB; peak %d / tracking table capacity %d; freed but alive %lu, %llu MB), shared textures %u (%u of them unreferenced; evicted with pools %llu, on storage takeover %llu in total), texture re-uploads %llu in total, per-frame arena blocks created %llu in total, finalized textures still referenced %u (small table, %llu put in total); headroom to the system memory limit %s", frame, rss_mb, gpu, nd, nr, ns, kinds[0], kind_mb[0] >> 20, kinds[1], kind_mb[1] >> 20, kinds[2], live, (unsigned long long)(pool_b >> 20), pres, (unsigned long long)(pool_rb >> 20), (unsigned long long)(atomic_load(&g_sparse_heap_bytes) >> 20), peak, cap, dead_n, dead_mb, ashared, aorph, (unsigned long long)g_alias_evicted, (unsigned long long)g_alias_taken, (unsigned long long)g_pkg_reuploads, (unsigned long long)g_arena_made, nghost, (unsigned long long)ghost_puts, avail);
+    { char cb[256]; size_t o = 0; for (int t = 0; t < 32 && o < sizeof cb; t++) if (g_cnt_report[t] || g_cnt_reset[t]) o += snprintf(cb + o, sizeof cb - o, " type %d: %llu reports %llu resets;", t, (unsigned long long)g_cnt_report[t], (unsigned long long)g_cnt_reset[t]);
+      if (o) MLOG("counters up to frame %llu (since the start):%s", frame, cb); }
+    { static uint64_t lc, lo; uint64_t c = g_sl_calls, o = g_sl_opn; MLOG("sparse mapping updates up to frame %llu: %llu calls with %llu operations since the last readout (%llu calls in total)", frame, (unsigned long long)(c - lc), (unsigned long long)(o - lo), (unsigned long long)c); lc = c; lo = o; }
+    if (top_on && top_sz[0]) { char b[640]; size_t o = 0; for (int k = 0; k < 8 && top_sz[k] && o < sizeof b; k++) o += snprintf(b + o, sizeof b - o, "%s%llux%llux%llu fmt %llu %.0f MB", k ? ", " : "", top_d[k] & 0xffff, top_d[k] >> 16 & 0xffff, top_d[k] >> 32 & 0xffff, top_d[k] >> 48, top_sz[k] / 1048576.0);
+        MLOG("memory: largest plain textures: %s", b); }
+    if (top_on && ngrp) { char b[900]; size_t o = 0;   // the 10 shapes holding the most bytes
+        for (int r = 0; r < 10 && o < sizeof b; r++) { int m = -1; for (unsigned g = 0; g < ngrp; g++) if (grp_n[g] && (m < 0 || grp_b[g] > grp_b[m])) m = (int)g; if (m < 0) break;
+            o += snprintf(b + o, sizeof b - o, "%s%u x %llux%llux%llu fmt %llu = %.0f MB", r ? ", " : "", grp_n[m], grp_d[m] & 0xffff, grp_d[m] >> 16 & 0xffff, grp_d[m] >> 32 & 0xffff, grp_d[m] >> 48, grp_b[m] / 1048576.0); grp_n[m] = 0; }
+        MLOG("memory: plain textures by shape (each Metal object once; %u more serials share one): %s", ndup, b); }
     { void mtl_vc_stats(unsigned *, uint64_t *, uint64_t *), mtl_tb2_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t mtl_tex_mis_count(void); unsigned vn; uint64_t vh, vm, tb, tm, tf, tc, tcb;
       mtl_vc_stats(&vn, &vh, &vm); mtl_tb2_stats(&tb, &tm, &tf, &tc, &tcb);
       MLOG("texture views by texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total; texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
@@ -3198,6 +3553,7 @@ void mtl_tex_release(tex_t *t) {
     pthread_mutex_unlock(&g_cpu_tex_mu);
     pthread_mutex_unlock(&g_smu);
     serial_del(t->serial);
+    if (t->pool && nvn_sparse_pool(t->pool) && t->L.size >= SPARSE_LAYERS_MIN) { sparse_layers_finalized(t->serial); sparse_store_finalized(t->serial); }   // only a texture sparse_layers_upload may hold
     mtl_vc_drop(t->serial);
     treg_retire_serial(t->serial);
 }
@@ -3444,6 +3800,14 @@ static int udc_on(void) {
 // Mario: off by default (only DM_NVN_TBDR=1 turns it on). These optimizations infer read / write relations from "which textures are bound in texture slots", while 38% of this game's shaders use bindless textures (handles in uniform buffers, NVN_RB_TEXU),
 //   so the inference would miss readers - e.g. deciding an attachment is never read afterwards and not storing it. Turn them back on once they recognize bindless readers.
 static int tbdr_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_TBDR"); v = e && !strcmp(e, "1"); if (!v) MLOG("TBDR optimizations off by default (this game uses bindless textures; DM_NVN_TBDR=1 turns them on)"); } return v; }
+// DM_NVN_TBDR_OFF=<part>[,<part>...] (none by default): with DM_NVN_TBDR=1, these parts stay off, to find the one that breaks a picture: store (attachments decided not to be stored),
+// hoist (pure-clear passes hoisted), fuse (readable tile pass merge), dsneed (depth / stencil attached only when needed), merge (same-target continuation of a pass). Other parts have their
+// own switches: DM_NVN_DEFER=0, DM_NVN_ZSKIP=0, DM_NVN_XV=0
+static int tbdr_part(const char *name) {
+    static char off[128]; static int rd; if (!rd) { rd = 1; const char *e = getenv("DM_NVN_TBDR_OFF"); if (e) { snprintf(off, sizeof off, ",%s,", e); MLOG("DM_NVN_TBDR_OFF: TBDR parts kept off: %s", e); } }
+    if (!off[0]) return 1;
+    char k[24]; snprintf(k, sizeof k, ",%s,", name); return !strstr(off, k);
+}
 static int rt_range_on(void) { static int v = -1; if (v < 0) { const char *e=getenv("DM_NVN_RT_RANGE"); v=e && !strcmp(e,"1"); } return v; }   // Narrow candidate, off by default
 // ---------- In-process A/B phases (DM_AB, measurement) ----------
 // DM_AB=<frames> splits the run into phases of that many frames (frame f is in phase f / frames) and alternates the switches whose value is ab (sw_mode; DM_NVN_BARRIER=ab so far):
@@ -4113,8 +4477,13 @@ static void shmap_load(void) {
 #include "nvn_pso_skey.h"
 #include "nvn_geometry.h"
 #include "nvn_feedback.h"
-@interface NvProg : NSObject { @public NvShader *sh[NVN_NSTAGE]; char gs_miss[17]; NvProg *geo_raster, *geo_lean_raster; } @end   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
-@implementation NvProg @end
+// Only the submission thread builds and consumes these lists. Each entry
+// points at a slot of the replay index, never at the texture bound to it.
+typedef struct { const uint64_t **slots; unsigned count; int ready; } sdx_reads;
+@interface NvProg : NSObject { @public sdx_reads reads[2]; NvShader *sh[NVN_NSTAGE]; char gs_miss[17]; NvProg *geo_raster, *geo_lean_raster; } @end   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
+@implementation NvProg
+- (void)dealloc { free(reads[0].slots); free(reads[1].slots); }
+@end
 // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
 @interface WarmItem : NSObject { @public int kind; NSString *key, *vs_key, *fs_key; NvShader *shader, *vs, *fs; pso_key pso; id<MTLFunction> fsfn; id object; } @end
 @implementation WarmItem @end
@@ -4482,7 +4851,7 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty; int view_pkg;   // view_pkg: CPU-written (packaged); only those depend on guest writes (view_dirty)
                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
-                 int prev, next, retired, gone; uint64_t transient_sub; } treg_t;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views)
+                 int prev, next, retired, gone; uint64_t transient_sub, used_f; } treg_t;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views)
 static treg_t *g_treg; static int g_ntreg;
 static nvn_hmap g_treg_serial = {.klen = 8};   // serial → first registered descriptor index + 1, under g_rmu
 static int *g_treg_transient; static size_t g_ntreg_transient, g_treg_transient_cap;
@@ -4573,6 +4942,51 @@ static void vc_put(uint64_t ser, const void *pool, const vc_key *k, id<MTLTextur
     unsigned i = s->next++ % VC_WAYS;
     if (s->view[i]) { defer_obj_unref((__bridge id)s->view[i]); CFRelease(s->view[i]); }
     s->k[i] = *k; s->view[i] = (void *)CFBridgingRetain(v); g_vc_new++;
+}
+// DM_NVN_PKG_EVICT=<seconds> (60 by default; 0 off): packaged textures (host copies of textures the game keeps in its own memory) not used for that long are dropped and uploaded
+// again from the game's memory at their next use. Mario Kart World keeps the textures of every course it has visited alive: in a 2-player session the copies grew from 1.2 to 2.3 GB
+// in 10 minutes, on top of the game's own copy, and with the Mac swapping the frame time rose from 17 to 34 ms (p95 125 ms). Sparse textures, textures re-uploaded since (dynamic
+// content, they keep a spare) and textures under 64 KB stay. Runs at the start of a submission on the submit thread, the only thread that resolves packaged textures; the old copy
+// is released behind the GPU fence like a finalized texture's. A texture ID is "used" when a draw looked it up (treg used_f) or tex_mtl resolved the texture (NvPkg used)
+static uint64_t g_pkg_ev_n, g_pkg_ev_mb;
+static void pkg_evict(void) {
+    static int secs = -1; if (secs < 0) { const char *e = getenv("DM_NVN_PKG_EVICT"); secs = e ? atoi(e) : 60; if (secs < 0) secs = 0;
+        if (secs) MLOG("packaged textures unused for %d s (%s) are dropped and uploaded again at their next use (DM_NVN_PKG_EVICT=0 off)", secs, g_pkg_wall ? "elapsed time" : "60 frames/s"); else MLOG("packaged texture eviction off (DM_NVN_PKG_EVICT=0)"); }
+    if (!secs) return;
+    uint64_t f = pkg_tick(), age = (uint64_t)secs * 60;
+    static uint64_t next; if (f < next || f < age) return; next = f + (g_pkg_wall ? 30 : 120);
+    // This runs before the submission autorelease pool. Keep candidates alive
+    // across a concurrent Finalize and release temporary view references here.
+    @autoreleasepool {
+    enum { MAXE = 256 }; uint64_t ser[MAXE]; NvPkg *pkv[MAXE]; int n = 0;
+    pthread_mutex_lock(&g_smu);
+    for (uint32_t i = 0; i < g_by_serial.cap && n < MAXE; i++) if (g_by_serial.vals[i]) {
+        __unsafe_unretained id o = (__bridge id)g_by_serial.vals[i];
+        if (![o isKindOfClass:[NvPkg class]]) continue;
+        NvPkg *k = (NvPkg *)o;
+        if (k->sparse || k->spare || k->view || !k->tex || k->used + age > f || k->tex.allocatedSize < 65536) continue;
+        memcpy(&ser[n], (const char *)g_by_serial.keys + (size_t)i * g_by_serial.klen, 8); pkv[n++] = k;
+    }
+    pthread_mutex_unlock(&g_smu);
+    uint64_t freed = 0; int done = 0;
+    for (int j = 0; j < n; j++) {
+        uint64_t last = 0;
+        os_unfair_lock_lock(&g_rmu);
+        for (int x = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &ser[j]); x; x = g_treg[x - 1].next)
+            last = MAX(last, g_treg[x - 1].used_f);
+        int busy = last + age > f;
+        if (!busy) for (int x = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &ser[j]); x; x = g_treg[x - 1].next) treg_drop_views(&g_treg[x - 1]);
+        os_unfair_lock_unlock(&g_rmu);
+        if (busy) { pkv[j]->used = g_pkg_wall ? last : f; continue; }
+        mtl_vc_drop(ser[j]);
+        pthread_mutex_lock(&g_smu);
+        id o = hm_get_id(&g_by_serial, &ser[j]);
+        if (o == pkv[j]) { freed += pkv[j]->tex.allocatedSize; obj_drop(o); hm_del_id(&g_by_serial, &ser[j]); g_ser_gen++; done++; }
+        pthread_mutex_unlock(&g_smu);
+    }
+    if (done) { g_pkg_ev_n += done; g_pkg_ev_mb += freed >> 20;
+        static int nl; if (nl++ < 40 || !(nl % 50)) MLOG("packaged textures unused for %d s dropped: %d, %llu MB (%llu, %llu MB since the start; DM_NVN_PKG_EVICT)", secs, done, (unsigned long long)(freed >> 20), (unsigned long long)g_pkg_ev_n, (unsigned long long)g_pkg_ev_mb); }
+    }
 }
 void mtl_vc_drop(uint64_t ser) { os_unfair_lock_lock(&g_rmu); vc_set *s = nvn_hm_del(&g_vc, &ser); if (s) vc_set_free(s); os_unfair_lock_unlock(&g_rmu); }
 void mtl_vc_stats(unsigned *n, uint64_t *hit, uint64_t *made) { os_unfair_lock_lock(&g_rmu); *n = g_vc.n; *hit = g_vc_hit; *made = g_vc_new; os_unfair_lock_unlock(&g_rmu); }
@@ -4749,7 +5163,7 @@ void mtl_set_tex_pool_n(int n) { g_tpool_n = n; }
 static id<MTLTexture> tex_by_id(int tid) {   // Caller holds g_rmu
     if (g_tpool_n && tid >= g_tpool_n) { if (!g_stat_tex_oob++) MLOG("texture ID %d outside the pool (capacity %d) treated as an empty slot: reads 0", tid, g_tpool_n); return nil; }
     if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok) { RED_ONCE(10, "texture ID %d not registered", tid); return nil; }
-    treg_t *rp = &g_treg[tid];
+    treg_t *rp = &g_treg[tid]; rp->used_f = pkg_tick();   // last use, for DM_NVN_PKG_EVICT (the cached-view path below skips tex_mtl)
     uint64_t sg = g_ser_gen, dg = nvn_dirty_now();   // Take the generations first and then look up: if a change happens in between, the next time must take the slow path
     if (rp->view && rp->view_ser == sg && (!rp->view_pkg || rp->view_dirty == dg)) return (__bridge id<MTLTexture>)rp->view;
     id<MTLTexture> v = (__bridge id<MTLTexture>)rp->view;
@@ -4839,7 +5253,10 @@ static id<MTLTexture> tex_by_id(int tid) {   // Caller holds g_rmu
 }
 // Hot-path object fetch: if the table entry is valid, return the table-held pointer directly (without ARC retain / autorelease), otherwise take the slow path to build / validate. Caller holds g_rmu.
 static inline __attribute__((always_inline)) void *tex_fast(int tid) {
-    if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == g_ser_gen && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now())) return g_treg[tid].view;
+    if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == g_ser_gen && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now())) {
+        if (g_pkg_wall && g_treg[tid].view_pkg) g_treg[tid].used_f = pkg_tick();
+        return g_treg[tid].view;
+    }
     return (__bridge void *)tex_by_id(tid);
 }
 // The texture type the shader declares differs from the one the descriptor gives: use a compatible view. Maxwell sample instructions carry their own dimension, and a non-array instruction reading a 2D array texture reads layer 0;
@@ -4958,7 +5375,11 @@ static id<MTLTexture> img_fit(int tid, id<MTLTexture> t, int dpf, uint64_t *rid)
     *rid = r->im_rid; return v;
 }
 static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
-    if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == g_ser_gen && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now())) { if (out) *out = g_treg[tid].view; return g_treg[tid].view_rid; }
+    if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == g_ser_gen && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now())) {
+        if (g_pkg_wall && g_treg[tid].view_pkg) g_treg[tid].used_f = pkg_tick();
+        if (out) *out = g_treg[tid].view;
+        return g_treg[tid].view_rid;
+    }
     id<MTLTexture> t = tex_by_id(tid); if (out) *out = (__bridge void *)t; return t ? t.gpuResourceID._impl : 0;
 }
 static MTLSamplerAddressMode wrapm(int w) {
@@ -7414,6 +7835,25 @@ static __unsafe_unretained id<MTLBuffer> g_c0_dim_buf; static size_t g_c0_dim_of
 #define C0_NX2_DISPATCH 4
 #endif
 static uint64_t g_geo_bind[5];
+// Only cache the translation of the original pool address. Inline uniform
+// writes can still redirect this draw to a shadow after the lookup. Just as
+// for vertex buffers, take the generation before resolving. No object is
+// retained. Diagnostics asking for the actual buffer bypass the cache.
+static inline int cbuf_addr(int stage, int reg, uint64_t addr, void **mb, uint64_t *mo, uint64_t *gpu) {
+    static struct { uint64_t addr, gen, gpu; } slots[NVN_NSTAGE][16];
+    uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
+    if (slots[stage][reg].addr == addr && slots[stage][reg].gen == gen) {
+        *gpu = slots[stage][reg].gpu;
+        g_cbuf_hits++;
+        return 1;
+    }
+    g_cbuf_misses++;
+    if (!mtl_gpu_addr(addr, 1, mb, mo, gpu)) return 0;
+    slots[stage][reg].addr = addr;
+    slots[stage][reg].gen = gen;
+    slots[stage][reg].gpu = *gpu;
+    return 1;
+}
 static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex);
 static int encode_args(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) { AP_B; int r = encode_args_(en, sh, nvn_stage, metal_vertex); AP_E(3); return r; }
 static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) {
@@ -7441,8 +7881,11 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
         if (b->kind == NVN_RB_GEOMETRY) { slots[aid] = g_geo_bind[reg]; continue; }
         if (b->kind == NVN_RB_CBUF) {
             const p_bind_buf *u = reg < 16 ? &S.ubo[nvn_stage][reg] : NULL;
-            void *mb; uint64_t mo, gpu;
-            if (!u || !u->addr || !mtl_gpu_addr(u->addr, 1, &mb, &mo, &gpu)) {   // reads 0 (the all-zero bank), as an unbound texture slot does, instead of through a null pointer
+            void *mb = NULL; uint64_t mo = 0, gpu;
+            int cached = g_cbuf_cache && !bl && !g_res_check_on;
+            if (!u || !u->addr || !(cached ? cbuf_addr(nvn_stage, reg, u->addr, &mb, &mo, &gpu)
+                                           : mtl_gpu_addr(u->addr, 1, &mb, &mo, &gpu))) {
+                // Read the all-zero bank instead of dereferencing a null pointer.
                 RED_ONCE(16, "stage %d cb%d has no uniform buffer bound", nvn_stage, reg); slots[aid] = zero_bank_gpu(); USE(zero_bank(), MTLResourceUsageRead); continue; }
             uint64_t ul = cb_len(sh, reg, u->size);   // what the shader can read of it
             if (g_nubd && ubd_hits(u->addr, u->addr + ul)) {   // inline updates deferred in this pass (see mtl_sub_update); ubd_conflict made sure they cover the binding or the rest can be read from memory
@@ -7839,7 +8282,7 @@ static void sd_finish(void) {
     if (!g_nsd) return;
     uint8_t nst[9];
     // Unchanged, loaded attachments already have their content in memory. Their proof depends only on writes in this pass, independently of future bindless readers or the optional lookahead.
-    if (tbdr_on() && sdx_decide(nst)) { for (int i = 0; i < g_nsd; i++) if (nst[i] == 2) g_sd[i].state = 2; else sd_need(&g_sd[i], nst[i] >> 2); }
+    if (tbdr_on() && tbdr_part("store") && sdx_decide(nst)) { for (int i = 0; i < g_nsd; i++) if (nst[i] == 2) g_sd[i].state = 2; else sd_need(&g_sd[i], nst[i] >> 2); }
     else for (int i = 0; i < g_nsd; i++) sd_need(&g_sd[i], 6);   // Pass ended outside the list / index unavailable: always write back
     for (int i = 0; i < g_nsd; i++) {
         sd_att *t = &g_sd[i]; int udc_dead = udc_on() && t->load && !t->wrote;
@@ -8330,6 +8773,40 @@ static uint32_t *g_rtx_seq, *g_drx_seq; static uint32_t g_rtx_n, g_rtx_cap, g_dr
 static void seq_push(uint32_t **v, uint32_t *n, uint32_t *cap, uint32_t x) { if (*n == *cap) { *cap = *cap ? *cap * 2 : 1024; *v = realloc(*v, *cap * sizeof **v); } (*v)[(*n)++] = x; }
 static void sdx_ev_add(sdx_ev e) { if (sdx_bucket(e.ser, 0) < 0) return; if (g_sdx_n == g_sdx_cap) { g_sdx_cap = g_sdx_cap ? g_sdx_cap * 2 : 4096; g_sdx = realloc(g_sdx, g_sdx_cap * sizeof *g_sdx); g_sdx_tmp = realloc(g_sdx_tmp, g_sdx_cap * sizeof *g_sdx); } g_sdx[g_sdx_n++] = e; }
 static void sdx_lvsl(const view_t *v, int hv, uint16_t *lv, uint16_t *sl) { *lv = (uint16_t)(hv && v->set_levels ? v->base_level : 0); *sl = (uint16_t)(hv && v->set_layers ? v->min_layer : 0); }
+// A program's reflection is fixed after prog_fold_gs. Keep the original
+// binding order (including duplicates) and resolve serials anew for every
+// draw. New program objects start with empty caches, even at reused guest
+// addresses. DM_NVN_SDX_CACHE=0 scans reflection on every draw as before.
+static void sdx_read_events(NvProg *pr, int compute, uint32_t seq, const uint8_t *p) {
+    sdx_reads *r = &pr->reads[compute];
+    if (r->ready) {
+        for (unsigned i = 0; i < r->count; i++) {
+            uint64_t ser = *r->slots[i];
+            if (ser) sdx_ev_add((sdx_ev){seq, 0, ser, p, 0, 0, SDX_READ, 0, 0, 1});
+        }
+        return;
+    }
+    if (g_sdx_cache) {
+        size_t capacity = 0;
+        for (int st = 0; st < NVN_NSTAGE; st++)
+            if (pr->sh[st] && compute == (st == 5)) capacity += pr->sh[st]->rf.nb;
+        if (capacity) r->slots = malloc(capacity * sizeof *r->slots);
+        r->ready = !capacity || r->slots != NULL;
+    }
+    for (int st = 0; st < NVN_NSTAGE; st++) {
+        __unsafe_unretained NvShader *sh = pr->sh[st];
+        if (!sh || compute != (st == 5) || sh->stage < 0 || sh->stage >= NVN_NSTAGE) continue;
+        for (int i = 0; i < sh->rf.nb; i++) {
+            const nvn_rbind *b = &sh->rf.b[i];
+            int k = b->kind == NVN_RB_IMG ? NTEX + b->reg :
+                    (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TBUF) ? b->reg : -1;
+            if (k < 0 || k >= NTEX + 32) continue;
+            const uint64_t *slot = &g_pp_slot[sh->stage][k];
+            if (r->slots) r->slots[r->count++] = slot;
+            if (*slot) sdx_ev_add((sdx_ev){seq, 0, *slot, p, 0, 0, SDX_READ, 0, 0, 1});
+        }
+    }
+}
 static void sdx_walk(const uint8_t *p, int depth) {
     if (depth > 64) { g_sdx_ok = 0; return; }
     for (uint32_t guard = 0; guard < 4000000 && p && g_sdx_ok; guard++) {
@@ -8363,10 +8840,7 @@ static void sdx_walk(const uint8_t *p, int depth) {
                 if (h.op != OP_DISPATCH) seq_push(&g_drx_seq, &g_drx_n, &g_drx_cap, seq);
                 const prog_t *pp = h.op == OP_DISPATCH ? g_pp_cprog : g_pp_prog; __unsafe_unretained NvProg *pr = pp ? prog_get(pp) : nil;
                 if (!pr) { for (int st = 0; st < NVN_NSTAGE; st++) for (int k = 0; k < NTEX + 32; k++) if (g_pp_slot[st][k]) sdx_ev_add((sdx_ev){seq, 0, g_pp_slot[st][k], p, 0, 0, SDX_READ, 0, 0, 1}); }
-                else for (int st = 0; st < NVN_NSTAGE; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh || (h.op == OP_DISPATCH) != (st == 5)) continue;
-                    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; int k = b->kind == NVN_RB_IMG ? NTEX + b->reg : (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TBUF) ? b->reg : -1;
-                        if (k < 0 || k >= NTEX + 32 || sh->stage < 0 || sh->stage >= NVN_NSTAGE) continue; uint64_t ser = g_pp_slot[sh->stage][k];
-                        if (ser) sdx_ev_add((sdx_ev){seq, 0, ser, p, 0, 0, SDX_READ, 0, 0, 1}); } }
+                else sdx_read_events(pr, h.op == OP_DISPATCH, seq, p);
                 const p_set_rt *r = g_pp_rt;
                 if (h.op != OP_DISPATCH && r) {
                     for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) { uint16_t lv, sl; sdx_lvsl(&r->cview[k], r->has_cview[k], &lv, &sl); sdx_ev_add((sdx_ev){seq, g_pp_rtseq, r->color[k]->serial, p, lv, sl, SDX_ATT, 0, 0, 2}); }
@@ -10054,12 +10528,12 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     if (!g_enc) rr_begin();
 #endif
     int defer_q_draw = !g_enc && !g_defer_replaying && g_defer_natq > 0;   // The draw that opens Q's render pass: after the render pass is opened as usual through hoist_try / fuse_try, replay P first and then draw this one
-    if (!g_enc && tbdr_on() && !g_geo_program) hoist_try();   // First hoist and execute the pure-clear render passes sandwiched between this render pass and its continuation (before rp_begin_ex, not occupying this render pass)
+    if (!g_enc && tbdr_on() && tbdr_part("hoist") && !g_geo_program) hoist_try();   // First hoist and execute the pure-clear render passes sandwiched between this render pass and its continuation (before rp_begin_ex, not occupying this render pass)
     // The deferral decision comes after hoist_try: hoisted pure-clear render passes are skipped in the lookahead, and only then can P's same-target continuation segment be recognized
     if (!g_enc && tbdr_on() && !g_geo_program && !defer_has_in_p() && !g_defer_replaying && !g_fz.active && !g_fz_checking && g_exec_next) { defer_try(dw, di); if (g_defer_cur->active && g_defer_cur->in_p) return; }
-    if (!g_enc && tbdr_on() && !g_fz_checking && !g_geo_program) fuse_try();   // Readable tile render pass merge is on by default; when the structure / same-pixel proof does not hold it still falls back to a normal render pass, and it is not re-entered during the CHECK redraw
+    if (!g_enc && tbdr_on() && tbdr_part("fuse") && !g_fz_checking && !g_geo_program) fuse_try();   // Readable tile render pass merge is on by default; when the structure / same-pixel proof does not hold it still falls back to a normal render pass, and it is not re-entered during the CHECK redraw
     if (!g_enc && !tbdr_on() && !g_geo_program && cshoist_on()) cs_hoist_try(pr, dw, di);   // see DM_NVN_CS_HOIST
-    int need = g_enc || !tbdr_on() ? 3 : pass_ds_need(), mode = defer_q_draw ? 0 : need == 0 ? 2 : need == 2 ? 3 : need == 1 ? 4 : 0;   // 2 attach neither, 3 attach stencil only, 4 attach depth only
+    int need = g_enc || !tbdr_on() || !tbdr_part("dsneed") ? 3 : pass_ds_need(), mode = defer_q_draw ? 0 : need == 0 ? 2 : need == 2 ? 3 : need == 1 ? 4 : 0;   // 2 attach neither, 3 attach stencil only, 4 attach depth only
     int skip_d = mode != 0;
     if (!g_enc) { g_fd_dw = dw; g_fd_di = di; }
     g_rp_layered = pr->sh[0] && pr->sh[0]->layer_out;
@@ -11257,9 +11731,9 @@ void mtl_exec(const uint8_t *p) {
                 const p_set_rt *r = a;
                 if (defer_begin_q(p)) break;
                 int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
-                if (g_enc && !pend && R.has_rt && tbdr_on() && rt_range_same(&R.rt,r)) {
+                if (g_enc && !pend && R.has_rt && tbdr_on() && tbdr_part("merge") && rt_range_same(&R.rt,r)) {
                     g_rt_merged = g_rt_range_active = g_rt_range_pending = 1; R.rt = *r; break; }
-                if (g_enc && g_fz.active && g_fz.phase == 1 && fz_reuse_op(p) && !pend && g_enc_mode != 1 && R.has_rt && tbdr_on() && rt_same(&g_fz.rt1, r)) {
+                if (g_enc && g_fz.active && g_fz.phase == 1 && fz_reuse_op(p) && !pend && g_enc_mode != 1 && R.has_rt && tbdr_on() && tbdr_part("merge") && rt_same(&g_fz.rt1, r)) {
                     g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("same-target continuation: first case pass %llu", g_stat_pass); PD("M %llu same-target continuation pass", g_stat_pass); break; }
                 // Do not continue a render pass opened only for a clear; one with fewer depth / stencil attachments can be continued (check the planes before drawing)
                 if (g_enc && g_enc_mode != 1 && !pend && R.has_rt && tbdr_on() && rt_same(&R.rt, r)) { g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("same-target continuation: first case pass %llu", g_stat_pass); PD("M %llu same-target continuation pass", g_stat_pass); R.rt = *r; break; }
