@@ -156,7 +156,8 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
           if (xd > 0) { uint64_t at = uc->uc_mcontext->__ss.__x[2]; uint8_t b[512]; vm_size_t got = 0; long n = xd > 512 ? 512 : xd;
             if (!vm_read_overwrite(mach_task_self(), at, n, (vm_address_t)b, &got)) { fprintf(stderr, "[dm]   [x2]:"); for (long k = 0; k < (long)got; k += 8) { uint64_t v; memcpy(&v, b + k, 8); fprintf(stderr, "%s%llx", k % 32 ? " " : "\n[dm]   ", (unsigned long long)v); } fputc('\n', stderr); } } }
         if (g_probe[i].hreg >= 0) probe_heapwalk(uc->uc_mcontext->__ss.__x[g_probe[i].hreg]);
-        dm_backtrace(uc->uc_mcontext->__ss.__fp);
+        { static int bt = -1; if (bt < 0) { const char *b = getenv("DM_PROBE_BT"); bt = !(b && !strcmp(b, "0")); }   // DM_PROBE_BT=0: no backtrace per hit (busy probes)
+          if (bt) dm_backtrace(uc->uc_mcontext->__ss.__fp); }
         funlockfile(stderr);
         uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot;
         return 1;

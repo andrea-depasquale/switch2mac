@@ -12,12 +12,15 @@ app_category	public.app-category.games
 
 # ---- Versions ----
 build	v0	1.0.0	main=9e244438c3d8ef1c703a6a85ef99c4f0	subsdk0=d39a7a3d44530bb61b35690e5b0383d5	sdk=90ebba182862b9ecdc21fcb87b999012
+# 1.8.0 (title version 917504): title, menus and a race tested (games/mario-kart-world/README.md). Its subsdk0 is the movie library (movie::VideoDecoder, hle_nx2_movie.c), its subsdk1 nnEcli (Mono; main takes only nn::ecli::Allocate / Deallocate from it)
+build	v917504	1.8.0	main=d00e4f399e411d0613aa8d26b1c02fef	subsdk0=746302f49f095cfca3d2188423c2bd77	subsdk1=8dec9c0b1bed821364e77b10a07b9a28	sdk=7a68b13d88183767fb9c7babffe89f3d
 package	v0
 shader_versions	v0
 
 # ---- Files ----
-# every module main imports from
-modules	main subsdk0 sdk
+# every module main imports from, in load order: the union of the versions (1.0.0: main subsdk0 sdk; 1.8.0 adds subsdk1). A subsdk a version's dump lacks is skipped
+# (switch2mac.py rewrites only the dump's modules, and the host skips a profile module whose rewritten tables are not there; main and sdk must be)
+modules	main subsdk0 subsdk1 sdk
 romfs_marker	Movie/StaffRoll_00.webm
 zip_store	.bwav:.sarc:.tscb:.webm:.xtx:.zs:.metallib
 

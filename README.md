@@ -9,7 +9,8 @@ switch2mac is a fork of [nxnative](https://github.com/seedds/nxnative), carried 
 | Game | Version | Status | On an M1 Max |
 |---|---|---|---|
 | Mario Kart World | 1.0.0 | Plays start to finish: menus, Grand Prix, free roam, traffic, movies | ~58 fps in races (Performance mode), 2560x1440 |
-| Mario Kart World | later updates | **Untested** | — |
+| Mario Kart World | 1.8.0 | Title, menus and a full race tested | 60 fps in races (Performance mode, M4 Pro), 2560x1440 |
+| Mario Kart World | other updates | **Untested** | — |
 | Your game? | | [docs/porting.md](docs/porting.md) | |
 
 > This repository holds no game content. You need a dump of a game you own; what the build makes from it must not be shared. See [LEGAL.md](LEGAL.md).
@@ -31,7 +32,7 @@ switch2mac is a fork of [nxnative](https://github.com/seedds/nxnative), carried 
 - **.NET 10 SDK** ([dot.net](https://dot.net)): the shader translator runs on it.
 - **Python 3.12 or newer** (python.org or Homebrew).
 - About 50 GB free disk space during the build (the game image is 22 GB; on the same APFS disk the app shares it instead of copying it).
-- Your dump of Mario Kart World 1.0.0: a folder with `exefs/` (main, main.npdm, sdk, subsdk0, rtld) and `romfs/`, or `base/exefs` and `base/romfs`. Already extracted, as dump tools write it: switch2mac needs no keys and decrypts nothing.
+- Your dump of Mario Kart World 1.0.0 or 1.8.0 (for 1.8.0, the update's own `exefs/` and `romfs/`): a folder with `exefs/` (main, main.npdm, sdk, subsdk0, rtld) and `romfs/`, or `base/exefs` and `base/romfs`. Already extracted, as dump tools write it: switch2mac needs no keys and decrypts nothing.
 
 ## Build it
 
@@ -99,11 +100,11 @@ If something still looks missing after a while (a shader the list does not cover
 
 ## Controls
 
-Controllers map by position (right button = A, bottom = B, top = X, left = Y; Nintendo pads by label). Keyboard: WASD left stick, arrow keys D-pad, J K U I = A B X Y, Q E = L R, Z C = ZL ZR, Return = +, Tab = −, F / G stick presses, 1 overlay, 2 settings, ⌃⌘F full screen, ⌘Q quit. The mouse is the touchscreen.
+Controllers map by position (right button = A, bottom = B, top = X, left = Y; Nintendo pads by label): on an Xbox pad, B (right) confirms and A (bottom) goes back. Keyboard: WASD left stick, arrow keys D-pad, J K U I = A B X Y, Q E = L R, Z C = ZL ZR, Return = +, Tab = −, F / G stick presses, 1 overlay, 2 settings, ⌃⌘F full screen, ⌘Q quit. The mouse is the touchscreen.
 
 ## Other game versions
 
-Only 1.0.0 is tested. `build` checks the dump's build ID and stops on any other version, because the profile ([`nxnative/dm/games/0400C3F00006E000/game.tsv`](nxnative/dm/games/0400C3F00006E000/game.tsv)) names the exact modules and build IDs it rewrites. To try an update, see [games/mario-kart-world/README.md](games/mario-kart-world/README.md#other-versions); expect new problems.
+1.0.0 and 1.8.0 are in the profile (1.8.0 tested less: title, menus and races). `build` checks the dump's build ID and stops on any other version, because the profile ([`nxnative/dm/games/0400C3F00006E000/game.tsv`](nxnative/dm/games/0400C3F00006E000/game.tsv)) names the exact modules and build IDs it rewrites. To try an update, see [games/mario-kart-world/README.md](games/mario-kart-world/README.md#other-versions); expect new problems.
 
 ## Problems
 
