@@ -135,7 +135,23 @@ def cb_hoist(msl):
             i = j; continue
         i += 1
     return '\n'.join(out)
-dmsh_mtlcache.PRE = cb_hoist
+# Shared memory past Metal's 32 KB a thread group, kept per thread (DMSH_SHARED_PRIVATE=0 off): nx2_split caps a compute shader's shared memory at 32 KB, Apple's limit. Mario Kart World's
+# bone builders (62d2f8445ab5978d and its siblings 4e0e8de032095269, 5a61f84aaef9f359, e1ea31ef25e558e3) ask 48 KB: each thread writes its object's bones, 48 bytes a bone at
+# (thread * bones + bone) * 12 words, and reads only its own back; with 64 threads and up to 16 bones the last third of a group's objects wrote past the 32 KB, kept no bones and
+# collapsed to a point: trees and cacti vanished and came back as the camera moved (which objects fall last in a group changes with what is in view; still, nothing changed).
+# A shader whose shared array is that capped size and that has no barrier (so no thread reads another's words) gets a private array of 512 words instead, indexed modulo 512:
+# one thread's words are a run of at most 512, which stays distinct modulo 512, and the private array has no size limit (Metal spills it to memory)
+SHARED_CAP_WORDS, SHARED_PRIV_WORDS = 8192, 512
+def shared_private(msl):
+    if os.environ.get('DMSH_SHARED_PRIVATE', '0') != '1': return msl   # off: per-thread arrays broke characters' caps and hair (a character's bones need far more than 512 words) and cost 30 fps
+    m = re.search(r'threadgroup spvUnsafeArray<(\w+), ' + str(SHARED_CAP_WORDS) + r'> (_\d+);', msl)
+    if not m or re.search(r'threadgroup_barrier|simdgroup_barrier|simd_[a-z]', msl): return msl
+    name = m.group(2)
+    uses = re.findall(r'\b' + name + r'\[[^\]]*\]', msl)
+    if not uses or any(not re.fullmatch(name + r'\[int\(_\d+\)\]', u) for u in uses): return msl   # only plain integer indices are rewritten
+    msl = msl.replace(m.group(0), f'spvUnsafeArray<{m.group(1)}, {SHARED_PRIV_WORDS}> {name};')
+    return re.sub(r'\b' + name + r'\[int\((_\d+)\)\]', lambda x: f'{name}[int({x.group(1)}) & {SHARED_PRIV_WORDS - 1}]', msl)
+dmsh_mtlcache.PRE = lambda msl: cb_hoist(shared_private(msl))
 CAS =os.environ.get('DMSH_CAS', os.path.join(cache_root, 'cas'))
 CAS_LOCKS, CAS_LOCKS_GUARD = {}, threading.Lock()
 PRE_STATS = collections.Counter()
