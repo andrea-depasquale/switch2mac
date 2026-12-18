@@ -324,7 +324,7 @@ static double footprint_gb(void) { task_vm_info_data_t vi; mach_msg_type_number_
 }
 @end
 // Settings panel (key 2, Esc closes): the app's settings list (Resources/dm/launcher.json, the same rows the launcher window has) over the game, dark cards as in the launcher.
-// A change is saved where the launcher reads it (launcher.<VAR> in the app's preferences, removed at the default) for the next start; the overlay and fullscreen apply at once.
+// The launcher reads launcher.<VAR> in app preferences on the next start. The overlay, fullscreen and Joy-Con split apply at once.
 // While it is open the keyboard and mouse do not reach the game
 static NSUserDefaults *settings_store(void) {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
@@ -332,20 +332,38 @@ static NSUserDefaults *settings_store(void) {
 }
 static NSColor *ui_accent(void) { return [NSColor colorWithCalibratedRed:80/255.0 green:1 blue:120/255.0 alpha:1]; }
 @interface DmPanelRow : NSObject
-@property(copy) NSDictionary *s; @property(strong) NSTextField *note;
+@property(copy) NSDictionary *s; @property(strong) NSTextField *note, *title;
 @end
 @implementation DmPanelRow @end
 @interface DmPanel : NSView
 @property(strong) NSMutableArray<DmPanelRow *> *rows;
+@property(strong) NSStackView *stack;
+@property(strong) NSScrollView *scroll;
+@property(strong) NSMutableArray<NSButton *> *groups;
 @end
 static DmPanel *g_panel;
+static NSMutableDictionary<NSString *, NSString *> *g_pending_settings;   // main thread, includes edits made since launch
 static void overlay_set(int mode);
 @implementation DmPanel
 static NSTextField *panel_label(NSString *t, CGFloat size, NSFontWeight w, NSColor *c) {
     NSTextField *l = [NSTextField wrappingLabelWithString:t]; l.font = [NSFont systemFontOfSize:size weight:w]; l.textColor = c; l.drawsBackground = NO; return l;
 }
 static NSString *setting_value(NSDictionary *s) {
-    const char *e = getenv([s[@"env"] UTF8String]); return e ? @(e) : s[@"default"];
+    NSString *env = s[@"env"];
+#ifdef DM_HAS_BORDERLESS_FULLSCREEN
+    if ([env isEqual:@"DM_FULLSCREEN"]) return front_window_full() ? @"1" : @"0";
+#else
+    if ([env isEqual:@"DM_FULLSCREEN"]) return (g_win.styleMask & NSWindowStyleMaskFullScreen) ? @"1" : @"0";
+#endif
+    if ([env isEqual:@"DM_OVERLAY"]) return g_ov_mode == 1 ? @"compact" : g_ov_mode == 2 ? @"detailed" : @"off";
+#if __has_include("joycon_split_mac.h")
+    if ([env isEqual:@"DM_JOYCON_SPLIT"]) return g_jc_split ? @"1" : @"0";
+#endif
+    if (g_pending_settings[env]) return g_pending_settings[env];
+    const char *e = getenv(env.UTF8String); return e ? @(e) : s[@"default"];
+}
+static NSString *slider_title(NSDictionary *s, double value) {
+    return [NSString stringWithFormat:@"%@ · %.0f%%", s[@"label"], value * 100];
 }
 - (instancetype)initWithFrame:(NSRect)r {
     if (!(self = [super initWithFrame:r])) return nil;
@@ -359,34 +377,102 @@ static NSString *setting_value(NSDictionary *s) {
     NSStackView *st = [NSStackView stackViewWithViews:@[]]; st.orientation = NSUserInterfaceLayoutOrientationVertical; st.alignment = NSLayoutAttributeLeading; st.spacing = 8;
     st.edgeInsets = NSEdgeInsetsMake(18, 20, 18, 20);
     NSTextField *title = panel_label(@"Settings", 20, NSFontWeightBold, NSColor.whiteColor);
-    NSTextField *sub = panel_label(@"2 or Esc closes · the overlay and display mode change at once, the rest at the next launch", 11, NSFontWeightMedium, ui_accent());
+    NSTextField *sub = panel_label(@"2 or Esc closes · Overlay, display mode and Joy-Con split apply immediately. Other changes apply on restart.", 11, NSFontWeightMedium, ui_accent());
+    [sub.widthAnchor constraintLessThanOrEqualToConstant:r.size.width - 56].active = YES;
     [st addArrangedSubview:title]; [st addArrangedSubview:sub];
-    NSString *sec = nil;
+    self.stack = st;
+    self.groups = [NSMutableArray array];
+    const char *mode = getenv("DM_SETTINGS_GROUPS");
+    BOOL grouped = !mode || strcmp(mode, "0");
+    NSString *sec = nil, *level = nil;
+    NSButton *group = nil;
     for (NSDictionary *s in list) {
         NSString *sc = [s[@"section"] isEqual:@"Game"] ? @"DISPLAY" : [s[@"section"] uppercaseString];
-        if (![sc isEqual:sec]) { sec = sc; NSTextField *h = panel_label(sc, 11, NSFontWeightBold, [NSColor colorWithWhite:0.6 alpha:1]); [st addArrangedSubview:h]; [st setCustomSpacing:4 afterView:h]; }
-        [st addArrangedSubview:[self card:s]];
+        if (![sc isEqual:sec]) {
+            sec = sc; level = nil;
+            NSTextField *h = panel_label(sc, 11, NSFontWeightBold, [NSColor colorWithWhite:0.6 alpha:1]);
+            [st addArrangedSubview:h]; [st setCustomSpacing:4 afterView:h];
+        }
+        NSString *next = grouped ? (s[@"level"] ?: @"basic") : @"basic";
+        if (![next isEqual:level]) {
+            level = next; group = nil;
+            if ([level isEqual:@"advanced"] || [level isEqual:@"testing"]) {
+                group = [NSButton buttonWithTitle:@"" target:self action:@selector(toggleGroup:)];
+                group.alignment = NSTextAlignmentLeft; group.bordered = NO;
+                group.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+                group.tag = self.rows.count;
+                [self.groups addObject:group]; [st addArrangedSubview:group];
+                [group.widthAnchor constraintEqualToConstant:r.size.width - 56].active = YES;
+                [group.heightAnchor constraintEqualToConstant:28].active = YES;
+            }
+        }
+        NSView *card = [self card:s];
+        card.hidden = group != nil;
+        [st addArrangedSubview:card];
     }
+    [self updateGroups];
     if (!list.count) [st addArrangedSubview:panel_label(@"No settings list in this app (Resources/dm/launcher.json).", 12, NSFontWeightRegular, NSColor.whiteColor)];
     NSScrollView *sv = [[NSScrollView alloc] initWithFrame:self.bounds]; sv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     sv.drawsBackground = NO; sv.hasVerticalScroller = YES;
     NSView *doc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, r.size.width, 10)]; [doc addSubview:st]; st.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[[st.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor], [st.trailingAnchor constraintEqualToAnchor:doc.trailingAnchor], [st.topAnchor constraintEqualToAnchor:doc.topAnchor]]];
-    doc.frame = NSMakeRect(0, 0, r.size.width - 16, st.fittingSize.height); sv.documentView = doc; [self addSubview:sv];
+    // Measured at the width it is shown at: fittingSize alone sized the list before its notes wrapped, so wrapped rows made it taller than measured and the last ones were cut off
+    CGFloat w = r.size.width - 16; [st.widthAnchor constraintEqualToConstant:w].active = YES;
+    doc.frame = NSMakeRect(0, 0, w, 100000); [doc layoutSubtreeIfNeeded];
+    doc.frame = NSMakeRect(0, 0, w, ceil(st.frame.size.height) + 8); [doc layoutSubtreeIfNeeded];
+    self.scroll = sv; sv.documentView = doc; [self addSubview:sv];
     [doc scrollPoint:NSMakePoint(0, doc.isFlipped ? 0 : doc.bounds.size.height)];
     return self;
+}
+- (NSArray<DmPanelRow *> *)members:(NSButton *)button {
+    NSUInteger start = button.tag, end = start + 1;
+    NSDictionary *first = self.rows[start].s;
+    while (end < self.rows.count && [self.rows[end].s[@"section"] isEqual:first[@"section"]] &&
+           [self.rows[end].s[@"level"] isEqual:first[@"level"]]) end++;
+    return [self.rows subarrayWithRange:NSMakeRange(start, end - start)];
+}
+- (void)updateGroups {
+    for (NSButton *button in self.groups) {
+        NSArray<DmPanelRow *> *members = [self members:button];
+        NSDictionary *s = members.firstObject.s;
+        NSString *name = [s[@"level"] isEqual:@"testing"] ? @"Testing & diagnostics" :
+                         [s[@"section"] isEqual:@"Controls"] ? @"Advanced controls" : @"Advanced settings";
+        NSInteger changed = 0;
+        for (DmPanelRow *row in members) {
+            NSString *v = setting_value(row.s), *def = row.s[@"default"];
+            if ([row.s[@"kind"] isEqual:@"range"] ? fabs(v.doubleValue - def.doubleValue) > 1e-6 : ![v isEqual:def]) changed++;
+        }
+        BOOL closed = members.firstObject.title.superview.hidden;
+        NSString *suffix = changed ? [NSString stringWithFormat:@"  ·  %ld changed", (long)changed] : @"";
+        button.title = [NSString stringWithFormat:@"%@  %@%@", closed ? @"▸" : @"▾", name, suffix];
+        button.accessibilityLabel = [NSString stringWithFormat:@"%@, %@%@", name, closed ? @"collapsed" : @"expanded", suffix];
+    }
+}
+- (void)toggleGroup:(NSButton *)button {
+    NSView *doc = self.scroll.documentView;
+    CGFloat top = NSHeight(doc.bounds) - NSMaxY(self.scroll.documentVisibleRect);
+    for (DmPanelRow *row in [self members:button]) {
+        NSView *card = row.title.superview;
+        card.hidden = !card.hidden;
+    }
+    [self updateGroups];
+    [doc layoutSubtreeIfNeeded];
+    [doc setFrameSize:NSMakeSize(NSWidth(doc.frame), ceil(NSHeight(self.stack.frame)) + 8)];
+    [doc layoutSubtreeIfNeeded];
+    [doc scrollPoint:NSMakePoint(0, NSHeight(doc.bounds) - MAX(top, 0) - NSHeight(self.scroll.contentView.bounds))];
 }
 - (BOOL)isFlipped { return YES; }
 - (NSView *)card:(NSDictionary *)s {
     NSView *c = [NSView new]; c.wantsLayer = YES; c.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.06].CGColor; c.layer.cornerRadius = 9;
     c.layer.borderWidth = 1; c.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.12].CGColor; c.translatesAutoresizingMaskIntoConstraints = NO;
     NSTextField *l = panel_label(s[@"label"], 13, NSFontWeightSemibold, NSColor.whiteColor);
-    DmPanelRow *row = [DmPanelRow new]; row.s = s; [self.rows addObject:row];
+    DmPanelRow *row = [DmPanelRow new]; row.s = s; row.title = l; [self.rows addObject:row];
     NSString *v = setting_value(s); NSControl *ctl;
     if ([s[@"kind"] isEqual:@"choice"]) {
         NSPopUpButton *p = [NSPopUpButton new]; for (NSArray *o in s[@"options"]) { [p addItemWithTitle:o[1]]; p.lastItem.representedObject = o[0]; if ([o[0] isEqual:v]) [p selectItem:p.lastItem]; }
         ctl = p;
     } else if ([s[@"kind"] isEqual:@"range"]) {
+        l.stringValue = slider_title(s, v.doubleValue);
         NSSlider *sl = [NSSlider sliderWithValue:v.doubleValue minValue:[s[@"min"] doubleValue] maxValue:[s[@"max"] doubleValue] target:nil action:nil]; sl.continuous = NO;
         [sl.widthAnchor constraintEqualToConstant:150].active = YES; ctl = sl;
     } else { NSSwitch *w = [NSSwitch new]; w.state = [v isEqual:s[@"on"] ?: @"1"] ? NSControlStateValueOn : NSControlStateValueOff; ctl = w; }
@@ -405,11 +491,20 @@ static NSString *setting_value(NSDictionary *s) {
     return c;
 }
 - (void)changed:(NSControl *)ctl {
-    NSDictionary *s = self.rows[(NSUInteger)ctl.tag].s; NSString *v;
+    DmPanelRow *row = self.rows[(NSUInteger)ctl.tag];
+    NSDictionary *s = row.s; NSString *v;
     if ([ctl isKindOfClass:NSPopUpButton.class]) v = ((NSPopUpButton *)ctl).selectedItem.representedObject;
-    else if ([ctl isKindOfClass:NSSlider.class]) v = [NSString stringWithFormat:@"%.2f", ctl.doubleValue];
+    else if ([ctl isKindOfClass:NSSlider.class]) {
+        double step = [s[@"step"] doubleValue], lo = [s[@"min"] doubleValue];
+        if (step > 0) ctl.doubleValue = lo + round((ctl.doubleValue - lo) / step) * step;
+        row.title.stringValue = slider_title(s, ctl.doubleValue);
+        v = fabs(ctl.doubleValue - [s[@"default"] doubleValue]) < 1e-6 ? s[@"default"] : [NSString stringWithFormat:@"%.2f", ctl.doubleValue];
+    }
     else v = ((NSSwitch *)ctl).state == NSControlStateValueOn ? (s[@"on"] ?: @"1") : (s[@"off"] ?: @"0");
     NSString *env = s[@"env"]; NSUserDefaults *u = settings_store(); NSString *key = [@"launcher." stringByAppendingString:env];
+    if (!g_pending_settings) g_pending_settings = [NSMutableDictionary new];
+    g_pending_settings[env] = v;
+    [self updateGroups];
     if ([v isEqual:s[@"default"]]) [u removeObjectForKey:key]; else [u setObject:v forKey:key];
     LOG("front end: setting %s = %s (%s)", env.UTF8String, v.UTF8String, u ? "saved for the next launch" : "not saved: no app preferences");
     if ([env isEqual:@"DM_OVERLAY"]) overlay_set([v isEqual:@"off"] ? 0 : [v isEqual:@"detailed"] ? 2 : 1);

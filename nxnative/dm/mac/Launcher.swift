@@ -51,7 +51,10 @@ struct LauncherView: View {
                     else {
                         ForEach(m.rows(in: current, basic: true)) { r in card { SettingRow(s: r, m: m) } }
                         let adv = m.rows(in: current, basic: false)
-                        if !adv.isEmpty {
+                        if grouped && adv.contains(where: { $0.level == "advanced" || $0.level == "testing" }) {
+                            disclosure(current == "Controls" ? "Advanced controls" : "Advanced settings", adv.filter { $0.level != "testing" })
+                            disclosure("Testing & diagnostics", adv.filter { $0.level == "testing" })
+                        } else if !adv.isEmpty {
                             Text("ADVANCED").font(.system(size: 11, weight: .bold, design: .monospaced)).foregroundStyle(.secondary).padding(.top, 8).padding(.leading, 4)
                             ForEach(adv) { r in card { SettingRow(s: r, m: m) } }
                         }
@@ -76,6 +79,25 @@ struct LauncherView: View {
         .background(LinearGradient(colors: [Color(white: 0.10), Color(white: 0.05)], startPoint: .top, endPoint: .bottom))
         .preferredColorScheme(.dark)
         .frame(minWidth: 560, idealWidth: 600, minHeight: 520)
+    }
+
+    private let grouped = ProcessInfo.processInfo.environment["DM_SETTINGS_GROUPS"] != "0"
+
+    @ViewBuilder private func disclosure(_ title: String, _ rows: [Setting]) -> some View {
+        if !rows.isEmpty {
+            let count = rows.filter { !$0.isDefault(m.values[$0.env] ?? $0.def) }.count
+            DisclosureGroup {
+                ForEach(rows) { r in card { SettingRow(s: r, m: m) } }
+            } label: {
+                HStack {
+                    Text(title).font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    if count > 0 { Text("\(count) changed").foregroundStyle(Self.accent).font(.caption) }
+                }
+            }
+            .id(current + title)
+            .padding(.vertical, 6)
+        }
     }
 
     private var current: String { tabs.contains(tab) ? tab : (tabs.first ?? "Saves") }
