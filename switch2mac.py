@@ -11,7 +11,7 @@ The dump folder holds exefs/ (main, main.npdm, sdk, ...) and romfs/, or base/exe
 Everything the build writes goes to ./work (--work names another folder). Nothing of the game is in this repository.
 Each supported game has a folder in games/ (game.json names it); its profile is nxnative/dm/games/<title ID>.
 """
-import argparse, datetime, hashlib, json, os, re, shutil, struct, subprocess, sys
+import argparse, datetime, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -222,8 +222,6 @@ def run_game(a):
     w = paths(a)[0]; tf = w / 'title.txt'
     if not tf.exists(): sys.exit('no finished build: run build first')
     tid = tf.read_text().strip(); g = GAMES[tid]; r = w / 'run'
-    for d in ('save', 'temp', 'shdump'): (r / d).mkdir(parents=True, exist_ok=True)
-    (r / 'ctl.txt').write_text(''); (w / 'logs').mkdir(exist_ok=True)
     e = dict(os.environ, DM_ROOT=str(w), DM_ROMFS=str(w / 'extract/RomFS.img'), DM_SAVE=str(r / 'save'), DM_TEMP=str(r / 'temp'), DM_NVN_SHDUMP=str(r / 'shdump'),
              DM_MSL_DIR=str(w / 'cache/metal_shader_cache'), DM_FONT_DIR=str(w / 'build/font'), DM_NVN_SHMAP=str(w / 'profile' / tid / 'shader_map.tsv'),
              DM_GAMES_DIR=str(w / 'profile'), DM_GAMES_FIRST='1', DM_LANG='en-US', DM_WINDOW='1', DM_AUDIO='1', DM_CTL=str(r / 'ctl.txt'))
@@ -233,10 +231,23 @@ def run_game(a):
     for kv in a.vars:
         if '=' not in kv: sys.exit(f'{kv}: expected VAR=value')
         k, v = kv.split('=', 1); e[k] = v
+    # Use the current source list, even when the last packed app predates a new setting.
+    # Raw runs ignore app preferences. Keep explicit overrides, including zero and empty values.
+    if e.get('DM_LAUNCHER_DEFAULTS') != '0' and (g['dir'] / 'launcher.py').is_file():
+        with tempfile.TemporaryDirectory() as tmp:
+            listing = Path(tmp) / 'launcher.json'
+            subprocess.run([py(), g['dir'] / 'launcher.py', NX, w / 'build/patched', listing],
+                           env=e, stdout=subprocess.DEVNULL, check=True)
+            for row in json.loads(listing.read_text(encoding='utf-8'))['settings']:
+                e.setdefault(row['env'], row['default'])
+            if not a.print:
+                shutil.copyfile(listing, w / 'build/launcher.json')  # key 2 reads this beside font/
     cmd = [str(NX / 'dm/host/dmhost'), str(w / 'build/patched')]
     log = w / 'logs' / f'run-{datetime.datetime.now():%Y%m%d-%H%M%S}.log'
     print(' '.join(f'{k}={e[k]}' for k in sorted(e) if k.startswith('DM_')) + ' ' + ' '.join(cmd))
     if a.print: return
+    for d in ('save', 'temp', 'shdump'): (r / d).mkdir(parents=True, exist_ok=True)
+    (r / 'ctl.txt').write_text(''); (w / 'logs').mkdir(exist_ok=True)
     print(f'log: {log}', flush=True)
     with log.open('w') as f:
         p = subprocess.Popen(cmd, env=e, cwd=r, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')

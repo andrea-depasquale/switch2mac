@@ -16,6 +16,8 @@ switch2mac is a fork of [nxnative](https://github.com/seedds/nxnative), carried 
 
 ## What you get (Mario Kart World)
 
+See the [1.8.0 setup, controls, split-screen benchmarks and performance switches](docs/mkw-multiplayer.md).
+
 `Mario Kart World.app`: a normal, double-clickable Mac app that carries everything it needs (it keeps working after you delete the build folder).
 
 - Opens straight into the game, windowed or full screen.

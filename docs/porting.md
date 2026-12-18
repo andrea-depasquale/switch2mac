@@ -48,7 +48,7 @@ Build, then run the game straight from `work/` with a log:
 ./switch2mac.py run
 ```
 
-`run` takes host switches as `VAR=value` arguments, and writes everything to the terminal and to `work/logs/run-<time>.log`. To match the app's defaults, add the switches from the game's `launcher.py` (Mario Kart World: `DM_NVN_ENC_THREAD=1`).
+`run` takes host switches as `VAR=value` arguments, and writes everything to the terminal and to `work/logs/run-<time>.log`. It reads the game’s `env.txt` and generates fresh defaults from `launcher.py`. It ignores the installed app’s saved preferences. Explicit arguments override the shell environment, which overrides the game defaults. Use `run --print` to check the command without launching. For the previous raw host behavior, use `run DM_LAUNCHER_DEFAULTS=0` to skip the launcher rows while keeping `env.txt`.
 
 Read the log in this order:
 

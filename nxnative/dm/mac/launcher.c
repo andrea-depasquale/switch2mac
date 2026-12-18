@@ -6,7 +6,7 @@
 // (the previous run's kept as <title ID>.prev.log). Environment switches: one KEY=VALUE per line in <Application Support folder>/env.txt, then Resources/dm/env.txt (the first one wins; neither
 // replaces a variable already set), as the iOS app reads Documents/env.txt and dm/env.txt. Then the player's saved choices: launcher.<VAR> strings in the app's preferences domain (its bundle ID), which a
 // front end or a settings window writes, each checked against the bundle's settings (Info.plist DMSettings, from launcher.json) and used only for a variable still unset; DM_SAVED_CHOICES=0 ignores them.
-// So the order is: the launch environment, the player's env.txt, the bundle's, saved choices, the host's tested defaults (docs/frontends.md, Saved choices).
+// Order: launch environment, player's env.txt, bundle's env.txt, saved choices, launcher defaults, host defaults.
 // Before the host starts, the settings window (dm/mac/Launcher.swift dm_mac_launcher, linked in by pack_app.py) runs in this process and puts the player's settings into the environment; it keeps
 // what the launch environment and the env files set (DM_ENV_LAUNCH_KEYS, DM_ENV_FILE_KEYS). DM_LAUNCHER=0 or --no-launcher (open <app> --args --no-launcher) starts the game without the window,
 // with the saved choices; so does "Show this window at launch" turned off.
@@ -134,6 +134,22 @@ static void saved_choices(void) {   // after the env files, before the bundle's 
     }
 }
 
+// A hidden window still uses the defaults from launcher.json. Older bundles lack this field.
+static void launcher_defaults(CFArrayRef rules) {
+    const char *enabled = getenv("DM_LAUNCHER_DEFAULTS");
+    if (enabled && !strcmp(enabled, "0")) return;
+    for (CFIndex i = 0; rules && i < CFArrayGetCount(rules); i++) {
+        CFTypeRef rule = CFArrayGetValueAtIndex(rules, i);
+        char env[128], value[256];
+        if (!rule_env(rule, env, sizeof env) || getenv(env)) continue;
+        CFTypeRef v = CFDictionaryGetValue(rule, CFSTR("default"));
+        if (!v || CFGetTypeID(v) != CFStringGetTypeID() || !CFStringGetCString(v, value, sizeof value, kCFStringEncodingUTF8)) continue;
+        if (!saved_accepted(rule, v, value)) continue;
+        setenv(env, value, 0);
+        fprintf(stderr, "launcher: env %s=%s (default)\n", env, value);
+    }
+}
+
 // Cloud saves: the folder chosen in the settings window (Launcher.swift CloudSavesSection, cloudSaves.folder in the app's preferences) becomes DM_SAVE_SYNC
 // (dm/host/save_sync.h), with or without the window; a DM_SAVE_SYNC the launch environment or an env file set wins. A front end may write the key too (docs/frontends.md, The cloud saves folder)
 static void cloud_saves_folder(void) {
@@ -189,7 +205,7 @@ int main(int argc, char **argv) {
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
     int shown = window ? dm_mac_launcher() : 2;
     if (!shown) return 0;   // Quit: no game
-    if (shown == 2) saved_choices();
+    if (shown == 2) { saved_choices(); launcher_defaults(rules); }
     cloud_saves_folder();
     setenv("DM_ROOT", sup, 0); setenv("DM_ROMFS", romfs, 0); setenv("DM_SAVE", save, 0); setenv("DM_TEMP", temp, 0);
     // Shaders the game builds at run time (Switch 2 mesh / task programs among them) are not in its files: the host saves each one it has no library for into
